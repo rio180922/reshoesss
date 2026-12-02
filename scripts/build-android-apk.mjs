@@ -7,7 +7,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const ANDROID_DIR = path.join(ROOT_DIR, 'android');
-const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const ASSETS_DIR = path.join(ANDROID_DIR, 'app', 'src', 'main', 'assets');
 const RES_DIR = path.join(ANDROID_DIR, 'app', 'src', 'main', 'res');
 const LOGO_PATH = path.join(ROOT_DIR, 'public', 'images', 'reshoes-logo.png');
@@ -37,7 +36,17 @@ const rawVersionCode =
 const parsedVersionCode = Number.parseInt(rawVersionCode, 10);
 const versionCode = Number.isFinite(parsedVersionCode) && parsedVersionCode > 0 ? parsedVersionCode : 1;
 const releaseTag = getArgValue('--tag') || `v${versionName}`;
-const outDir = path.resolve(ROOT_DIR, getArgValue('--out-dir') || 'release-assets');
+const distDir = path.resolve(ROOT_DIR, getArgValue('--dist-dir') || 'dist');
+const outApkArg = getArgValue('--out-apk');
+const outDirArg = getArgValue('--out-dir');
+const outApkPath = outApkArg ? path.resolve(ROOT_DIR, outApkArg) : null;
+const outDir = path.resolve(ROOT_DIR, outDirArg || 'release-assets');
+
+if (!process.env.ANDROID_HOME && process.env.ANDROID_SDK_ROOT) {
+  process.env.ANDROID_HOME = process.env.ANDROID_SDK_ROOT;
+} else if (process.env.ANDROID_HOME && !process.env.ANDROID_SDK_ROOT) {
+  process.env.ANDROID_SDK_ROOT = process.env.ANDROID_HOME;
+}
 
 function runCommand(cmd, cmdArgs, cwd) {
   const result = spawnSync(cmd, cmdArgs, {
@@ -59,14 +68,14 @@ if (!skipWebBuild) {
   runCommand('npm', ['run', 'build'], ROOT_DIR);
 }
 
-if (!fs.existsSync(DIST_DIR) || !fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
-  throw new Error(`Web bundle not found at ${DIST_DIR}. Run "npm run build" first.`);
+if (!fs.existsSync(distDir) || !fs.existsSync(path.join(distDir, 'index.html'))) {
+  throw new Error(`Web bundle not found at ${distDir}. Run "npm run build" first.`);
 }
 
-console.log('Syncing web assets to android/app/src/main/assets...');
+console.log(`Syncing web assets from ${distDir} to android/app/src/main/assets...`);
 fs.rmSync(ASSETS_DIR, { recursive: true, force: true });
 fs.mkdirSync(ASSETS_DIR, { recursive: true });
-fs.cpSync(DIST_DIR, ASSETS_DIR, { recursive: true });
+fs.cpSync(distDir, ASSETS_DIR, { recursive: true });
 
 if (fs.existsSync(LOGO_PATH)) {
   const densities = ['mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi'];
@@ -121,8 +130,8 @@ runCommand(
   gradleCmd,
   [
     ...gradleTasks,
-    `--no-daemon`,
-    `--stacktrace`,
+    '--no-daemon',
+    '--stacktrace',
     `-PversionName=${versionName}`,
     `-PversionCode=${versionCode}`,
   ],
@@ -141,8 +150,6 @@ function findFirstApk(dirPath) {
   return null;
 }
 
-fs.mkdirSync(outDir, { recursive: true });
-
 const debugApk = findFirstApk(path.join(ANDROID_DIR, 'app', 'build', 'outputs', 'apk', 'debug'));
 const releaseApk = findFirstApk(path.join(ANDROID_DIR, 'app', 'build', 'outputs', 'apk', 'release'));
 
@@ -150,24 +157,35 @@ if (!debugApk && !releaseApk) {
   throw new Error('Gradle completed without producing an APK file.');
 }
 
-if (hasSignedRelease && releaseApk) {
-  const primaryOut = path.join(outDir, `reshoes-technician-${releaseTag}.apk`);
-  fs.copyFileSync(releaseApk, primaryOut);
-  console.log(`Copied signed release APK -> ${primaryOut}`);
-  if (debugApk) {
-    const debugOut = path.join(outDir, `reshoes-technician-${releaseTag}-debug.apk`);
-    fs.copyFileSync(debugApk, debugOut);
-    console.log(`Copied debug APK -> ${debugOut}`);
-  }
-} else {
-  if (debugApk) {
+const primarySourceApk = hasSignedRelease && releaseApk ? releaseApk : (debugApk || releaseApk);
+
+if (outApkPath && primarySourceApk) {
+  fs.mkdirSync(path.dirname(outApkPath), { recursive: true });
+  fs.copyFileSync(primarySourceApk, outApkPath);
+  console.log(`Copied Android APK -> ${outApkPath}`);
+}
+
+if (!outApkPath || outDirArg) {
+  fs.mkdirSync(outDir, { recursive: true });
+  if (hasSignedRelease && releaseApk) {
     const primaryOut = path.join(outDir, `reshoes-technician-${releaseTag}.apk`);
-    fs.copyFileSync(debugApk, primaryOut);
-    console.log(`Copied installable debug APK -> ${primaryOut}`);
-  }
-  if (releaseApk) {
-    const unsignedOut = path.join(outDir, `reshoes-technician-${releaseTag}-release-unsigned.apk`);
-    fs.copyFileSync(releaseApk, unsignedOut);
-    console.log(`Copied unsigned release APK -> ${unsignedOut}`);
+    fs.copyFileSync(releaseApk, primaryOut);
+    console.log(`Copied signed release APK -> ${primaryOut}`);
+    if (debugApk) {
+      const debugOut = path.join(outDir, `reshoes-technician-${releaseTag}-debug.apk`);
+      fs.copyFileSync(debugApk, debugOut);
+      console.log(`Copied debug APK -> ${debugOut}`);
+    }
+  } else {
+    if (debugApk) {
+      const primaryOut = path.join(outDir, `reshoes-technician-${releaseTag}.apk`);
+      fs.copyFileSync(debugApk, primaryOut);
+      console.log(`Copied installable debug APK -> ${primaryOut}`);
+    }
+    if (releaseApk) {
+      const unsignedOut = path.join(outDir, `reshoes-technician-${releaseTag}-release-unsigned.apk`);
+      fs.copyFileSync(releaseApk, unsignedOut);
+      console.log(`Copied unsigned release APK -> ${unsignedOut}`);
+    }
   }
 }
