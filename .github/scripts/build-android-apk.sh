@@ -88,6 +88,14 @@ android {
     }
 }
 
+configurations.configureEach {
+    // Kotlin 1.8+ folds the JDK 7/8 extension classes into kotlin-stdlib.
+    // Exclude legacy split artifacts pulled by older AndroidX transitive dependencies
+    // to prevent duplicate classes during D8 packaging.
+    exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk7'
+    exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk8'
+}
+
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'androidx.webkit:webkit:1.12.1'
