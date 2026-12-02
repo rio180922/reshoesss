@@ -121,10 +121,7 @@ export interface PersistedState {
 
 const STORAGE_KEY = 'reshoes_web_state_v2';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
-const DEFAULT_APK_SERVER_URL = (
-  import.meta.env.VITE_SERVER_URL ||
-  'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app'
-).trim();
+const DEFAULT_APK_SERVER_URL = (import.meta.env.VITE_SERVER_URL || '').trim();
 
 function detectStandaloneShell(): boolean {
   if (typeof window === 'undefined') return false;
@@ -136,8 +133,27 @@ function detectStandaloneShell(): boolean {
   );
 }
 
-function normalizeServerBaseUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
+export function normalizeServerBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let withScheme = trimmed;
+  if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(withScheme)) {
+    const isLocalOrIp =
+      /^(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/|$)/i.test(
+        withScheme
+      ) || /^[^/]+:\d+(\/|$)/.test(withScheme);
+    withScheme = `${isLocalOrIp ? 'http' : 'https'}://${withScheme}`;
+  }
+  try {
+    const parsed = new URL(withScheme);
+    let pathname = parsed.pathname.replace(/\/+$/, '');
+    if (/\/api(\/.*)?$/i.test(pathname)) {
+      pathname = pathname.replace(/\/api(\/.*)?$/i, '');
+    }
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    return withScheme.replace(/\/+$/, '');
+  }
 }
 
 function loadInitialServerUrl(): string {
@@ -149,7 +165,9 @@ function loadInitialServerUrl(): string {
   } catch {
     // Ignore storage read errors
   }
-  return detectStandaloneShell() ? DEFAULT_APK_SERVER_URL : '';
+  return detectStandaloneShell() && DEFAULT_APK_SERVER_URL
+    ? normalizeServerBaseUrl(DEFAULT_APK_SERVER_URL)
+    : '';
 }
 
 function createInitialPersistedState(): PersistedState {
@@ -239,8 +257,8 @@ interface ReShoesContextValue {
   lastSyncedAt: number | null;
   serverUrl: string;
   isStandaloneApp: boolean;
-  setServerUrl: (url: string) => void;
-  testServerConnection: (candidateUrl?: string) => Promise<{ ok: boolean; latencyMs?: number; error?: string }>;
+  setServerUrl: (url: string) => string;
+  testServerConnection: (candidateUrl?: string) => Promise<{ ok: boolean; latencyMs?: number; normalizedUrl?: string; error?: string }>;
   refreshFromServer: () => Promise<void>;
   toasts: ToastItem[];
   showToast: (message: string, tone?: ToastItem['tone']) => void;
@@ -463,6 +481,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setConnectionStatus('offline');
       return;
     }
+    if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
+      setConnectionStatus('offline');
+      return;
+    }
     try {
       const res = await fetch(buildApiUrl('/api/state'));
       if (!res.ok) throw new Error('HTTP error');
@@ -474,7 +496,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch {
       setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
     }
-  }, [applyServerSnapshot, buildApiUrl]);
+  }, [applyServerSnapshot, buildApiUrl, isStandaloneApp]);
 
   // Initial HTTP fetch + single managed WebSocket subscription with clean reconnect
   useEffect(() => {
@@ -486,6 +508,10 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const connectWs = () => {
       if (unmounted) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setConnectionStatus('offline');
+        return;
+      }
+      if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
         setConnectionStatus('offline');
         return;
       }
@@ -552,7 +578,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.removeEventListener('offline', handleOffline);
       ws?.close();
     };
-  }, [applyServerSnapshot, buildWsUrl, refreshFromServer, serverUrl]);
+  }, [applyServerSnapshot, buildWsUrl, isStandaloneApp, refreshFromServer, serverUrl]);
 
   useEffect(() => {
     try {
@@ -628,15 +654,31 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       } catch {
         // Ignore storage errors
       }
-      showToast(normalized ? `Server workshop diatur ke ${normalized}` : 'Menggunakan server bawaan (same-origin).', 'info');
+      showToast(
+        normalized
+          ? `Server workshop diatur ke ${normalized}`
+          : isStandaloneApp
+            ? 'URL server dikosongkan (mode lokal APK).'
+            : 'Menggunakan server bawaan (same-origin).',
+        'info'
+      );
       void refreshFromServer();
+      return normalized;
     },
-    [refreshFromServer, showToast]
+    [isStandaloneApp, refreshFromServer, showToast]
   );
 
   const testServerConnection = useCallback(
-    async (candidateUrl?: string): Promise<{ ok: boolean; latencyMs?: number; error?: string }> => {
+    async (
+      candidateUrl?: string
+    ): Promise<{ ok: boolean; latencyMs?: number; normalizedUrl?: string; error?: string }> => {
       const targetBase = normalizeServerBaseUrl(candidateUrl ?? serverUrlRef.current);
+      if (isStandaloneApp && !targetBase) {
+        return {
+          ok: false,
+          error: 'Masukkan URL server workshop terlebih dahulu (contoh: http://192.168.1.10:3000 atau https://server-anda.com).',
+        };
+      }
       const endpoint = targetBase ? `${targetBase}/api/health` : '/api/health';
       const started = Date.now();
       const controller = new AbortController();
@@ -644,23 +686,129 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       try {
         const res = await fetch(endpoint, { method: 'GET', signal: controller.signal });
         if (!res.ok) {
-          return { ok: false, error: `Server merespons HTTP ${res.status}.` };
+          return {
+            ok: false,
+            normalizedUrl: targetBase,
+            error: `Server merespons HTTP ${res.status} pada /api/health. Pastikan URL mengarah ke server ReShoes.`,
+          };
         }
         const json = (await res.json()) as { ok?: boolean };
         if (!json.ok) {
-          return { ok: false, error: 'Respons /api/health tidak valid.' };
+          return {
+            ok: false,
+            normalizedUrl: targetBase,
+            error: 'Respons /api/health tidak valid (bukan server ReShoes).',
+          };
         }
-        return { ok: true, latencyMs: Date.now() - started };
+        return { ok: true, normalizedUrl: targetBase, latencyMs: Date.now() - started };
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
-          return { ok: false, error: 'Timeout 5 detik saat menghubungi server.' };
+          return { ok: false, normalizedUrl: targetBase, error: 'Timeout 5 detik saat menghubungi server.' };
         }
-        return { ok: false, error: 'Tidak dapat terhubung ke URL server tersebut.' };
+        const netBridge = (
+          window as unknown as {
+            __RESHOES_NET_BRIDGE__?: { probeHealth?: (u: string) => string };
+          }
+        ).__RESHOES_NET_BRIDGE__;
+        if (netBridge?.probeHealth && targetBase) {
+          try {
+            const probeRaw = netBridge.probeHealth(endpoint);
+            const probe = JSON.parse(probeRaw) as {
+              ok?: boolean;
+              statusCode?: number;
+              location?: string;
+              corsOrigin?: string;
+              errorType?: string;
+              errorMessage?: string;
+            };
+            if (probe.statusCode && [301, 302, 303, 307, 308].includes(probe.statusCode)) {
+              const loc = probe.location || '';
+              if (loc.includes('__cookie_check') || loc.includes('accounts.google.com')) {
+                return {
+                  ok: false,
+                  normalizedUrl: targetBase,
+                  error: `URL preview privat memerlukan login browser (HTTP ${probe.statusCode}). Gunakan server publik (Cloud Run) atau IP lokal workshop (mis. http://192.168.1.10:3000).`,
+                };
+              }
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error: `Server mengalihkan permintaan (HTTP ${probe.statusCode}). Gunakan URL tujuan akhir secara langsung.`,
+              };
+            }
+            if (probe.statusCode === 404) {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error: 'Server merespons HTTP 404 pada /api/health. Pastikan URL server ReShoes benar dan aktif.',
+              };
+            }
+            if (probe.statusCode && probe.statusCode >= 400) {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error: `Server merespons HTTP ${probe.statusCode}.`,
+              };
+            }
+            if (probe.statusCode === 200) {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error:
+                  'Server terjangkau, namun WebView memblokir akses lintas-origin (CORS / Private Network Access). Pastikan backend ReShoes sudah diperbarui.',
+              };
+            }
+            if (probe.errorType === 'UnknownHostException') {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error: 'Host/domain server tidak ditemukan (DNS gagal). Periksa penulisan URL atau koneksi internet.',
+              };
+            }
+            if (probe.errorType === 'ConnectException') {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error:
+                  'Koneksi ditolak oleh server/port tersebut. Pastikan server ReShoes berjalan dan perangkat berada di jaringan Wi-Fi yang sama.',
+              };
+            }
+            if (probe.errorType === 'SocketTimeoutException') {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error: 'Timeout menghubungi server. Periksa firewall atau alamat IP/port server.',
+              };
+            }
+            if (probe.errorType?.includes('SSL')) {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error: 'Sertifikat SSL/HTTPS server tidak valid atau tidak cocok dengan domain.',
+              };
+            }
+            if (probe.errorMessage) {
+              return {
+                ok: false,
+                normalizedUrl: targetBase,
+                error: `Gagal terhubung: ${probe.errorMessage}`,
+              };
+            }
+          } catch {
+            // Fall back to generic message below
+          }
+        }
+        return {
+          ok: false,
+          normalizedUrl: targetBase,
+          error:
+            'Tidak dapat terhubung ke server tersebut (periksa alamat URL, koneksi Wi-Fi/internet, firewall, atau pastikan server ReShoes sedang aktif).',
+        };
       } finally {
         clearTimeout(timeout);
       }
     },
-    []
+    [isStandaloneApp]
   );
 
   const apiRequest = useCallback(
@@ -668,6 +816,12 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       url: string,
       options?: { method?: string; body?: unknown; actorOverrideId?: string }
     ): Promise<{ ok: boolean; data?: T; error?: string }> => {
+      if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) {
+        return {
+          ok: false,
+          error: 'URL server workshop belum dikonfigurasi pada aplikasi APK. Simpan URL server terlebih dahulu.',
+        };
+      }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         return {
           ok: false,
@@ -697,11 +851,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
         return {
           ok: false,
-          error: 'Gagal terhubung ke server produksi. Periksa jaringan dan coba ulang.',
+          error: 'Gagal terhubung ke server produksi. Periksa URL server & jaringan lalu coba ulang.',
         };
       }
     },
-    [applyServerSnapshot, buildApiUrl]
+    [applyServerSnapshot, buildApiUrl, isStandaloneApp]
   );
 
   const syncKvPatchToServer = useCallback(
@@ -710,6 +864,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       auditEntry?: { action: string; entityType: string; entityId: string; details: string },
       actorOverrideId?: string
     ) => {
+      if (isStandaloneApp && !normalizeServerBaseUrl(serverUrlRef.current)) return;
       const actorId = actorOverrideId ?? stateRef.current.activeMemberId;
       if (!actorId) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
@@ -743,7 +898,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         });
     },
-    [applyServerSnapshot, buildApiUrl]
+    [applyServerSnapshot, buildApiUrl, isStandaloneApp]
   );
 
   const makeAudit = useCallback(

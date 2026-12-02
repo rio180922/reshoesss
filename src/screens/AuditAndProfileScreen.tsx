@@ -52,7 +52,7 @@ export const AuditAndProfileScreen: React.FC = () => {
 
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
   const [testingConn, setTestingConn] = useState(false);
-  const [connTestResult, setConnTestResult] = useState<string | null>(null);
+  const [connTestResult, setConnTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -382,26 +382,40 @@ export const AuditAndProfileScreen: React.FC = () => {
             <div>
               <h3 className="text-sm font-extrabold">Koneksi Server Workshop (Android APK)</h3>
               <p className="text-[var(--text-secondary)]">
-                Atur alamat server backend ReShoes (Cloud atau IP lokal workshop) untuk sinkronisasi antrean real-time.
+                Atur alamat server backend ReShoes (Cloud publik atau IP lokal workshop) untuk sinkronisasi antrean real-time.
               </p>
             </div>
             <StatusBadge
-              label={connectionStatus === 'online' ? 'Terhubung' : connectionStatus === 'offline' ? 'Offline' : 'Menghubungkan'}
+              label={
+                connectionStatus === 'online'
+                  ? 'Terhubung'
+                  : !serverUrl
+                    ? 'Belum Diatur'
+                    : connectionStatus === 'offline'
+                      ? 'Offline'
+                      : 'Menghubungkan'
+              }
               tone={connectionStatus === 'online' ? 'success' : 'warning'}
             />
           </div>
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              setServerUrl(serverUrlDraft);
+              const saved = setServerUrl(serverUrlDraft);
+              setServerUrlDraft(saved);
+              setConnTestResult(null);
             }}
             className="flex flex-wrap gap-2"
           >
             <input
-              type="url"
+              type="text"
+              inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={serverUrlDraft}
               onChange={(e) => setServerUrlDraft(e.target.value)}
-              placeholder="https://...run.app atau http://192.168.1.10:3000"
+              placeholder="http://192.168.1.10:3000 atau https://server-anda.com"
               className="min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
             />
             <button
@@ -411,7 +425,14 @@ export const AuditAndProfileScreen: React.FC = () => {
                 setTestingConn(true);
                 const res = await testServerConnection(serverUrlDraft);
                 setTestingConn(false);
-                setConnTestResult(res.ok ? `Terhubung (${res.latencyMs ?? 0} ms)` : res.error ?? 'Gagal');
+                if (res.normalizedUrl) {
+                  setServerUrlDraft(res.normalizedUrl);
+                }
+                setConnTestResult(
+                  res.ok
+                    ? { ok: true, text: `Terhubung ke ${res.normalizedUrl || 'server'} (${res.latencyMs ?? 0} ms)` }
+                    : { ok: false, text: res.error ?? 'Gagal terhubung ke server.' }
+                );
               }}
               className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2 font-semibold disabled:opacity-50"
             >
@@ -425,7 +446,13 @@ export const AuditAndProfileScreen: React.FC = () => {
             </button>
           </form>
           {connTestResult && (
-            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">{connTestResult}</div>
+            <div
+              className={`text-[11px] font-semibold ${
+                connTestResult.ok ? 'text-[var(--success)]' : 'text-[var(--error)]'
+              }`}
+            >
+              {connTestResult.text}
+            </div>
           )}
         </ReShoesCard>
       )}
