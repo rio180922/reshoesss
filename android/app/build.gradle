@@ -50,13 +50,13 @@ android {
 }
 
 configurations.configureEach {
-    // Kotlin 1.8+ already contains the JDK 7/8 extension classes.
-    // Remove legacy split artifacts pulled transitively by AndroidX libraries.
     exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk7'
     exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk8'
 }
 
 dependencies {
+    implementation platform('org.jetbrains.kotlin:kotlin-bom:2.0.21')
     implementation 'androidx.appcompat:appcompat:1.7.0'
     implementation 'androidx.webkit:webkit:1.12.1'
 }
+
