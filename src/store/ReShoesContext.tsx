@@ -123,7 +123,7 @@ const STORAGE_KEY = 'reshoes_web_state_v2';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
 const DEFAULT_APK_SERVER_URL = (
   import.meta.env.VITE_SERVER_URL ||
-  'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app'
+  'https://reshoes-technician-api.onrender.com'
 ).trim();
 
 function detectStandaloneShell(): boolean {
@@ -640,7 +640,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const endpoint = targetBase ? `${targetBase}/api/health` : '/api/health';
       const started = Date.now();
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
+      const timeout = setTimeout(() => controller.abort(), 15000);
       try {
         const res = await fetch(endpoint, { method: 'GET', signal: controller.signal });
         if (!res.ok) {
@@ -653,9 +653,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ok: true, latencyMs: Date.now() - started };
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
-          return { ok: false, error: 'Timeout 5 detik saat menghubungi server.' };
+          return { ok: false, error: 'Server belum merespons dalam 15 detik. Jika menggunakan Render Free, tunggu server aktif lalu coba lagi.' };
         }
-        return { ok: false, error: 'Tidak dapat terhubung ke URL server tersebut.' };
+        return { ok: false, error: 'Tidak dapat menjangkau server. Periksa URL server, status deployment, koneksi internet, dan konfigurasi HTTPS/CORS.' };
       } finally {
         clearTimeout(timeout);
       }
