@@ -1,0 +1,88 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg: #F6F3EC;
+  --surface-primary: #FFFDF9;
+  --surface-secondary: #EFECE3;
+  --surface-elevated: #E6E1D5;
+  --deep-navy: #101C28;
+  --brand-gold: #E5B339;
+  --primary: #101C28;
+  --primary-hover: #1C2E40;
+  --primary-tint: #FBF1D4;
+  --text-primary: #131B24;
+  --text-secondary: #4C5764;
+  --text-muted: #6B747E;
+  --text-inverted: #FFFFFF;
+  --border-default: #E2DCD0;
+  --border-strong: #C9C0B0;
+  --divider-subtle: #EAE4D8;
+  --success: #167942;
+  --success-bg: #E7F5EC;
+  --warning: #B35C09;
+  --warning-bg: #FEF1DC;
+  --error: #C92A2A;
+  --error-bg: #FCE9E9;
+  --info: #0E628A;
+  --info-bg: #E6F3FA;
+  --accent-purple: #5D39B8;
+  --accent-purple-bg: #EFEAFA;
+}
+
+.dark {
+  --bg: #0B0E13;
+  --surface-primary: #131820;
+  --surface-secondary: #19202B;
+  --surface-elevated: #212A38;
+  --deep-navy: #111620;
+  --brand-gold: #E8BA46;
+  --primary: #E8BA46;
+  --primary-hover: #F3CB64;
+  --primary-tint: #2D2614;
+  --text-primary: #F2EFE9;
+  --text-secondary: #A6B0BE;
+  --text-muted: #838F9F;
+  --text-inverted: #0B0E13;
+  --border-default: #242D3B;
+  --border-strong: #364357;
+  --divider-subtle: #1D2532;
+  --success: #34D399;
+  --success-bg: #122B22;
+  --warning: #FBBF24;
+  --warning-bg: #2D220D;
+  --error: #F87171;
+  --error-bg: #31171A;
+  --info: #60A5FA;
+  --info-bg: #15253A;
+  --accent-purple: #A78BFA;
+  --accent-purple-bg: #231D3A;
+}
+
+@layer base {
+  html, body {
+    background-color: var(--bg);
+    color: var(--text-primary);
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+  }
+}

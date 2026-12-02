@@ -1,0 +1,80 @@
+name: Android & Web Build CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Detect project modules
+        id: detect
+        shell: bash
+        run: |
+          if [ -f "gradlew" ]; then
+            echo "has_gradle=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_gradle=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f "package.json" ]; then
+            echo "has_web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_web=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17
+        if: steps.detect.outputs.has_gradle == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure gradlew is executable and LF-formatted
+        if: steps.detect.outputs.has_gradle == 'true'
+        shell: bash
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+      - name: Set up Gradle
+        if: steps.detect.outputs.has_gradle == 'true'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build & Test Android (Gradle)
+        if: steps.detect.outputs.has_gradle == 'true'
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Set up Node.js 22
+        if: steps.detect.outputs.has_web == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install Web dependencies
+        if: steps.detect.outputs.has_web == 'true'
+        run: |
+          if [ -f "package-lock.json" ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Lint & Typecheck Web App
+        if: steps.detect.outputs.has_web == 'true'
+        run: npm run lint
+
+      - name: Build Web App
+        if: steps.detect.outputs.has_web == 'true'
+        run: npm run build
+
+      - name: Run Queue Engine & Migration 004 Integration Tests
+        if: steps.detect.outputs.has_web == 'true'
+        run: npx tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts

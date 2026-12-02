@@ -1,0 +1,54 @@
+name: Publish APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Check Gradle wrapper presence
+        id: check
+        shell: bash
+        run: |
+          if [ -f "gradlew" ]; then
+            echo "has_gradle=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_gradle=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 17
+        if: steps.check.outputs.has_gradle == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure gradlew is executable and LF-formatted
+        if: steps.check.outputs.has_gradle == 'true'
+        shell: bash
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+
+      - name: Set up Gradle
+        if: steps.check.outputs.has_gradle == 'true'
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build Debug APK
+        if: steps.check.outputs.has_gradle == 'true'
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        if: steps.check.outputs.has_gradle == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: reshoes-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn

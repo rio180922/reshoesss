@@ -1,0 +1,6 @@
+{
+  "name": "ReShoes Technician",
+  "description": "Sistem manajemen produksi sepatu, Quality Control, upah teknisi berbasis tahapan, payroll bulanan, laporan PDF, dan arsip dua bulanan untuk ReShoes Shoecare.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
