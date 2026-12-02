@@ -121,7 +121,10 @@ export interface PersistedState {
 
 const STORAGE_KEY = 'reshoes_web_state_v2';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
-const DEFAULT_APK_SERVER_URL = (import.meta.env.VITE_SERVER_URL || '').trim();
+const DEFAULT_APK_SERVER_URL = (
+  import.meta.env.VITE_SERVER_URL ||
+  'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app'
+).trim();
 
 function detectStandaloneShell(): boolean {
   if (typeof window === 'undefined') return false;

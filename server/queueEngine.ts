@@ -114,7 +114,9 @@ export class ProductionQueueEngine {
   private db: DatabaseSync;
 
   constructor(dbFilePath?: string) {
-    const targetPath = dbFilePath ?? path.join(process.cwd(), 'data', 'reshoes_production.db');
+    const targetPath =
+      dbFilePath ??
+      (process.env.RESHOES_DB_PATH || path.join(process.cwd(), 'data', 'reshoes_production.db'));
     if (targetPath !== ':memory:') {
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     }

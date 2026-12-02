@@ -10,7 +10,7 @@ import { OrderPhotoDocType, OrderStatus, PhotoType, ShoeQueueStatus } from './sr
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 app.use((req, res, next) => {
@@ -476,6 +476,9 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'Endpoint API tidak ditemukan.', code: 'NOT_FOUND' });
+    });
     app.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
