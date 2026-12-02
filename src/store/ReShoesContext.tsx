@@ -121,7 +121,10 @@ export interface PersistedState {
 
 const STORAGE_KEY = 'reshoes_web_state_v2';
 const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
-const DEFAULT_APK_SERVER_URL = 'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app';
+const DEFAULT_APK_SERVER_URL = (
+  import.meta.env.VITE_SERVER_URL ||
+  'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app'
+).trim();
 
 function detectStandaloneShell(): boolean {
   if (typeof window === 'undefined') return false;
@@ -237,6 +240,7 @@ interface ReShoesContextValue {
   serverUrl: string;
   isStandaloneApp: boolean;
   setServerUrl: (url: string) => void;
+  testServerConnection: (candidateUrl?: string) => Promise<{ ok: boolean; latencyMs?: number; error?: string }>;
   refreshFromServer: () => Promise<void>;
   toasts: ToastItem[];
   showToast: (message: string, tone?: ToastItem['tone']) => void;
@@ -625,8 +629,38 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         // Ignore storage errors
       }
       showToast(normalized ? `Server workshop diatur ke ${normalized}` : 'Menggunakan server bawaan (same-origin).', 'info');
+      void refreshFromServer();
     },
-    [showToast]
+    [refreshFromServer, showToast]
+  );
+
+  const testServerConnection = useCallback(
+    async (candidateUrl?: string): Promise<{ ok: boolean; latencyMs?: number; error?: string }> => {
+      const targetBase = normalizeServerBaseUrl(candidateUrl ?? serverUrlRef.current);
+      const endpoint = targetBase ? `${targetBase}/api/health` : '/api/health';
+      const started = Date.now();
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(endpoint, { method: 'GET', signal: controller.signal });
+        if (!res.ok) {
+          return { ok: false, error: `Server merespons HTTP ${res.status}.` };
+        }
+        const json = (await res.json()) as { ok?: boolean };
+        if (!json.ok) {
+          return { ok: false, error: 'Respons /api/health tidak valid.' };
+        }
+        return { ok: true, latencyMs: Date.now() - started };
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return { ok: false, error: 'Timeout 5 detik saat menghubungi server.' };
+        }
+        return { ok: false, error: 'Tidak dapat terhubung ke URL server tersebut.' };
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    []
   );
 
   const apiRequest = useCallback(
@@ -1939,6 +1973,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     serverUrl,
     isStandaloneApp,
     setServerUrl,
+    testServerConnection,
     refreshFromServer,
     toasts,
     showToast,

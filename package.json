@@ -7,6 +7,8 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "lint": "tsc --noEmit && eslint src server server.ts",
+    "test": "tsx --test tests/queueEngine.test.ts tests/migration004.postgres.test.ts",
+    "build:apk": "node scripts/build-android-apk.mjs",
     "start": "NODE_ENV=production tsx server.ts"
   },
   "dependencies": {

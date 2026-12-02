@@ -20,3 +20,10 @@ app/google-services.json
 *-debug.log
 /dist
 /data
+/release-assets
+/android/.gradle
+/android/build
+/android/app/build
+/android/app/src/main/assets
+/android/app/src/main/res/mipmap-*
+*.apk

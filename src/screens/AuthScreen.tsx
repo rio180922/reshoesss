@@ -13,12 +13,15 @@ export const AuthScreen: React.FC = () => {
     isStandaloneApp,
     serverUrl,
     setServerUrl,
+    testServerConnection,
     connectionStatus,
   } = useReShoes();
   const [selectedMember, setSelectedMember] = useState<WorkshopMember | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [requirePinCheck, setRequirePinCheck] = useState(false);
   const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connTestResult, setConnTestResult] = useState<string | null>(null);
 
   const activeMembers = state.members.filter((m) => m.active);
 
@@ -239,12 +242,28 @@ export const AuthScreen: React.FC = () => {
                 className="min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
               />
               <button
+                type="button"
+                disabled={testingConn}
+                onClick={async () => {
+                  setTestingConn(true);
+                  const res = await testServerConnection(serverUrlDraft);
+                  setTestingConn(false);
+                  setConnTestResult(res.ok ? `Terhubung (${res.latencyMs ?? 0} ms)` : res.error ?? 'Gagal');
+                }}
+                className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 font-semibold disabled:opacity-50"
+              >
+                {testingConn ? 'Menguji...' : 'Uji Koneksi'}
+              </button>
+              <button
                 type="submit"
                 className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
               >
                 Simpan Server
               </button>
             </form>
+            {connTestResult && (
+              <div className="text-[11px] font-semibold text-[var(--text-secondary)]">{connTestResult}</div>
+            )}
           </ReShoesCard>
         )}
       </div>

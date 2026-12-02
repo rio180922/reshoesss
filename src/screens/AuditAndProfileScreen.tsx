@@ -42,8 +42,17 @@ export const AuditAndProfileScreen: React.FC = () => {
     updateSystemSettings,
     loadDemoWorkshopData,
     clearAllOperationalData,
+    isStandaloneApp,
+    serverUrl,
+    setServerUrl,
+    testServerConnection,
+    connectionStatus,
     showToast,
   } = useReShoes();
+
+  const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connTestResult, setConnTestResult] = useState<string | null>(null);
 
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -365,6 +374,60 @@ export const AuditAndProfileScreen: React.FC = () => {
             </form>
           </ReShoesCard>
         </div>
+      )}
+
+      {isStandaloneApp && (
+        <ReShoesCard className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-extrabold">Koneksi Server Workshop (Android APK)</h3>
+              <p className="text-[var(--text-secondary)]">
+                Atur alamat server backend ReShoes (Cloud atau IP lokal workshop) untuk sinkronisasi antrean real-time.
+              </p>
+            </div>
+            <StatusBadge
+              label={connectionStatus === 'online' ? 'Terhubung' : connectionStatus === 'offline' ? 'Offline' : 'Menghubungkan'}
+              tone={connectionStatus === 'online' ? 'success' : 'warning'}
+            />
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setServerUrl(serverUrlDraft);
+            }}
+            className="flex flex-wrap gap-2"
+          >
+            <input
+              type="url"
+              value={serverUrlDraft}
+              onChange={(e) => setServerUrlDraft(e.target.value)}
+              placeholder="https://...run.app atau http://192.168.1.10:3000"
+              className="min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+            />
+            <button
+              type="button"
+              disabled={testingConn}
+              onClick={async () => {
+                setTestingConn(true);
+                const res = await testServerConnection(serverUrlDraft);
+                setTestingConn(false);
+                setConnTestResult(res.ok ? `Terhubung (${res.latencyMs ?? 0} ms)` : res.error ?? 'Gagal');
+              }}
+              className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3.5 py-2 font-semibold disabled:opacity-50"
+            >
+              {testingConn ? 'Menguji...' : 'Uji Koneksi'}
+            </button>
+            <button
+              type="submit"
+              className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
+            >
+              Simpan Server
+            </button>
+          </form>
+          {connTestResult && (
+            <div className="text-[11px] font-semibold text-[var(--text-secondary)]">{connTestResult}</div>
+          )}
+        </ReShoesCard>
       )}
 
       {/* Demo Data Simulator & Data Reset */}
