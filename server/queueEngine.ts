@@ -701,8 +701,12 @@ export class ProductionQueueEngine {
    * Synchronizes non-queue KV collections (inventory, payrolls, opex, templates, catalog, settings, members)
    * without overwriting server-authoritative queue/production tables.
    */
-  syncNonQueueCollections(actorId: string | undefined, patch: Partial<ServerStateSnapshot>): ServerStateSnapshot {
-    this.requireActor(actorId);
+  syncNonQueueCollections(
+    actorId: string | undefined,
+    patch: Partial<ServerStateSnapshot>,
+    auditEntry?: { action: string; entityType: string; entityId: string; details: string }
+  ): ServerStateSnapshot {
+    const actor = this.requireActor(actorId);
     const kvKeys: Array<keyof ServerStateSnapshot> = [
       'settings',
       'members',
@@ -734,6 +738,9 @@ export class ProductionQueueEngine {
           this.setKv(k, patch[k], now);
         }
       });
+      if (auditEntry && auditEntry.action && auditEntry.entityType) {
+        this.insertAuditLog(actor, auditEntry.action, auditEntry.entityType, auditEntry.entityId, auditEntry.details);
+      }
     });
     return this.getFullSnapshot();
   }
@@ -2365,6 +2372,241 @@ export class ProductionQueueEngine {
       this.setKv('otherFinancialEntries', [], now);
       this.setKv('financialSnapshots', [], now);
       this.setKv('whatsappLogs', [], now);
+      return this.getFullSnapshot();
+    });
+  }
+
+  generateMonthlyPayroll(
+    actorId: string | undefined,
+    periodMonth: string
+  ): { generatedCount: number; snapshot: ServerStateSnapshot } {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const earningRows = this.db
+        .prepare('SELECT id, data_json FROM technician_earnings WHERE period_month = ?')
+        .all(periodMonth) as Array<{ id: string; data_json: string }>;
+      const monthEarnings = earningRows.map((r) => JSON.parse(r.data_json) as TechnicianEarning);
+      if (monthEarnings.length === 0) {
+        return { generatedCount: 0, snapshot: this.getFullSnapshot() };
+      }
+
+      const byTech = new Map<string, TechnicianEarning[]>();
+      monthEarnings.forEach((e) => {
+        const list = byTech.get(e.technicianId) ?? [];
+        list.push(e);
+        byTech.set(e.technicianId, list);
+      });
+
+      const nextPayrolls = [...this.getKv<Payroll[]>('payrolls', [])];
+      const earningPayrollMap = new Map<string, string>();
+
+      byTech.forEach((list, techId) => {
+        const existingIdx = nextPayrolls.findIndex((p) => p.technicianId === techId && p.periodMonth === periodMonth);
+        const gross = list.reduce((a, b) => a + b.amountRp, 0);
+        const techName = list[0].technicianName;
+
+        if (existingIdx >= 0) {
+          const existing = nextPayrolls[existingIdx];
+          const net = Math.max(0, gross + existing.adjustmentTotalRp);
+          const outstanding = Math.max(0, net - existing.totalPaidRp);
+          nextPayrolls[existingIdx] = {
+            ...existing,
+            stageCount: list.length,
+            grossEarningsRp: gross,
+            outstandingRp: outstanding,
+            updatedAt: now,
+          };
+          list.forEach((e) => earningPayrollMap.set(e.id, existing.id));
+        } else {
+          const pid = generateId('pay');
+          nextPayrolls.unshift({
+            id: pid,
+            technicianId: techId,
+            technicianName: techName,
+            periodMonth,
+            stageCount: list.length,
+            grossEarningsRp: gross,
+            adjustmentTotalRp: 0,
+            totalPaidRp: 0,
+            outstandingRp: gross,
+            status: 'DRAFT',
+            approvedById: null,
+            createdAt: now,
+            updatedAt: now,
+          });
+          list.forEach((e) => earningPayrollMap.set(e.id, pid));
+        }
+      });
+
+      const updateStmt = this.db.prepare('UPDATE technician_earnings SET data_json = ? WHERE id = ?');
+      monthEarnings.forEach((e) => {
+        const mappedPayrollId = earningPayrollMap.get(e.id);
+        if (mappedPayrollId) {
+          updateStmt.run(JSON.stringify({ ...e, payrollId: mappedPayrollId }), e.id);
+        }
+      });
+
+      this.setKv('payrolls', nextPayrolls, now);
+      this.insertAuditLog(actor, 'GENERATE_PAYROLL', 'Payroll', periodMonth, `Generate payroll periode ${periodMonth}`);
+      return { generatedCount: byTech.size, snapshot: this.getFullSnapshot() };
+    });
+  }
+
+  recordPayrollPayment(
+    actorId: string | undefined,
+    params: {
+      payrollId: string;
+      amountRp: number;
+      method: string;
+      referenceNote?: string;
+      receiptImageDataUrl?: string | null;
+    }
+  ): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    return this.runTx(() => {
+      const now = Date.now();
+      const payrolls = this.getKv<Payroll[]>('payrolls', []);
+      const payroll = payrolls.find((p) => p.id === params.payrollId);
+      if (!payroll) {
+        throw new QueueEngineError(404, 'PAYROLL_NOT_FOUND', 'Data payroll tidak ditemukan.');
+      }
+
+      const amount = Math.max(0, Number(params.amountRp) || 0);
+      if (amount <= 0) {
+        throw new QueueEngineError(400, 'INVALID_AMOUNT', 'Nominal pembayaran gaji harus lebih dari Rp0.');
+      }
+
+      const pay: PayrollPayment = {
+        id: generateId('ppay'),
+        payrollId: payroll.id,
+        technicianId: payroll.technicianId,
+        technicianName: payroll.technicianName,
+        periodMonth: payroll.periodMonth,
+        amountRp: amount,
+        method: params.method || 'Transfer Bank',
+        referenceNote: params.referenceNote?.trim() || null,
+        receiptImageDataUrl: params.receiptImageDataUrl ?? null,
+        recordedById: actor.id,
+        recordedByName: actor.displayName,
+        createdAt: now,
+      };
+
+      const nextPaid = payroll.totalPaidRp + amount;
+      const net = Math.max(0, payroll.grossEarningsRp + payroll.adjustmentTotalRp);
+      const nextOutstanding = Math.max(0, net - nextPaid);
+      const nextStatus = nextOutstanding <= 0 ? ('PAID' as const) : ('PARTIALLY_PAID' as const);
+
+      const nextPayrolls = payrolls.map((p) =>
+        p.id === payroll.id
+          ? { ...p, totalPaidRp: nextPaid, outstandingRp: nextOutstanding, status: nextStatus, updatedAt: now }
+          : p
+      );
+      const existingPayments = this.getKv<PayrollPayment[]>('payrollPayments', []);
+      const nextPayments = [pay, ...existingPayments];
+
+      this.setKv('payrolls', nextPayrolls, now);
+      this.setKv('payrollPayments', nextPayments, now);
+
+      const earningRows = this.db
+        .prepare('SELECT id, data_json FROM technician_earnings WHERE technician_id = ? AND period_month = ?')
+        .all(payroll.technicianId, payroll.periodMonth) as Array<{ id: string; data_json: string }>;
+      const updateStmt = this.db.prepare('UPDATE technician_earnings SET data_json = ? WHERE id = ?');
+      earningRows.forEach((r) => {
+        const e = JSON.parse(r.data_json) as TechnicianEarning;
+        updateStmt.run(
+          JSON.stringify({ ...e, paidStatus: nextOutstanding <= 0 ? 'PAID' : 'PARTIALLY_PAID' }),
+          r.id
+        );
+      });
+
+      this.insertAuditLog(
+        actor,
+        'PAYROLL_PAYMENT',
+        'Payroll',
+        payroll.id,
+        `Bayar ${payroll.technicianName} Rp${amount.toLocaleString('id-ID')} (${pay.method})`
+      );
+      return this.getFullSnapshot();
+    });
+  }
+
+  executeArchiveReset(actorId: string | undefined, batchId: string): ServerStateSnapshot {
+    const actor = this.requireManager(actorId);
+    if (actor.role !== 'OWNER') {
+      throw new QueueEngineError(403, 'OWNER_ONLY', 'Hanya Owner yang dapat mengeksekusi reset arsip.');
+    }
+    return this.runTx(() => {
+      const now = Date.now();
+      const batches = this.getKv<ArchiveBatch[]>('archiveBatches', []);
+      const targetBatch = batches.find((b) => b.id === batchId);
+      if (!targetBatch) {
+        throw new QueueEngineError(404, 'BATCH_NOT_FOUND', 'Batch arsip tidak ditemukan.');
+      }
+
+      const orders = (
+        this.db.prepare('SELECT data_json FROM orders').all() as Array<{ data_json: string }>
+      ).map((r) => JSON.parse(r.data_json) as Order);
+      const completedOrders = orders.filter((o) => !o.archived && o.status === 'COMPLETED');
+      const completedOrderIds = new Set(completedOrders.map((o) => o.id));
+
+      completedOrders.forEach((o) => {
+        this.saveOrder({
+          ...o,
+          archived: true,
+          status: 'ARCHIVED',
+          archiveBatchId: batchId,
+          updatedAt: now,
+        });
+      });
+
+      this.getAllShoes().forEach((s) => {
+        if (completedOrderIds.has(s.orderId) && !s.archived) {
+          this.saveShoe({
+            ...s,
+            archived: true,
+            status: 'ARCHIVED',
+            archiveBatchId: batchId,
+            updatedAt: now,
+          });
+        }
+      });
+
+      this.getAllAssignments().forEach((a) => {
+        if (completedOrderIds.has(a.orderId) && !a.archived) {
+          this.saveAssignment({
+            ...a,
+            archived: true,
+            status: 'ARCHIVED',
+            archiveBatchId: batchId,
+            updatedAt: now,
+          });
+        }
+      });
+
+      const nextBatches = batches.map((b) =>
+        b.id === batchId ? { ...b, status: 'RESET_EXECUTED' as const, updatedAt: now } : b
+      );
+      this.setKv('archiveBatches', nextBatches, now);
+
+      const settings = this.getKv<SystemSettings>('settings', createDefaultSystemSettings(now));
+      this.setKv(
+        'settings',
+        {
+          ...settings,
+          lastArchivePeriod: targetBatch.periodLabel ?? settings.lastArchivePeriod,
+          updatedAt: now,
+        },
+        now
+      );
+
+      this.insertAuditLog(
+        actor,
+        'EXECUTE_ARCHIVE_RESET',
+        'ArchiveBatch',
+        batchId,
+        `Reset operasional ${completedOrderIds.size} order selesai (data keuangan tetap utuh)`
+      );
       return this.getFullSnapshot();
     });
   }

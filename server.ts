@@ -94,8 +94,11 @@ app.get('/api/state', (_req, res) => {
 
 app.post('/api/state/sync', (req, res) => {
   try {
-    const patch = (req.body as { patch?: Partial<ServerStateSnapshot> })?.patch ?? {};
-    const snapshot = queueEngine.syncNonQueueCollections(actorIdFromReq(req), patch);
+    const body = (req.body as {
+      patch?: Partial<ServerStateSnapshot>;
+      auditEntry?: { action: string; entityType: string; entityId: string; details: string };
+    }) ?? {};
+    const snapshot = queueEngine.syncNonQueueCollections(actorIdFromReq(req), body.patch ?? {}, body.auditEntry);
     broadcastSnapshot('state:patch', snapshot);
     res.json({ snapshot });
   } catch (err) {
@@ -353,6 +356,38 @@ app.post('/api/demo/clear', (req, res) => {
   try {
     const snapshot = queueEngine.clearAllOperationalData(actorIdFromReq(req));
     broadcastSnapshot('demo:cleared', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/payroll/generate', (req, res) => {
+  try {
+    const { periodMonth } = req.body as { periodMonth: string };
+    const result = queueEngine.generateMonthlyPayroll(actorIdFromReq(req), periodMonth);
+    broadcastSnapshot('payroll:generated', result.snapshot);
+    res.json(result);
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/payroll/payment', (req, res) => {
+  try {
+    const snapshot = queueEngine.recordPayrollPayment(actorIdFromReq(req), req.body);
+    broadcastSnapshot('payroll:payment', snapshot);
+    res.json({ snapshot });
+  } catch (err) {
+    handleRouteError(res, err);
+  }
+});
+
+app.post('/api/archive/execute-reset', (req, res) => {
+  try {
+    const { batchId } = req.body as { batchId: string };
+    const snapshot = queueEngine.executeArchiveReset(actorIdFromReq(req), batchId);
+    broadcastSnapshot('archive:reset', snapshot);
     res.json({ snapshot });
   } catch (err) {
     handleRouteError(res, err);

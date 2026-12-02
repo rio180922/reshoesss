@@ -53,10 +53,16 @@ export const AuditAndProfileScreen: React.FC = () => {
   const [invitePin, setInvitePin] = useState('123456');
   const [inviteTechId, setInviteTechId] = useState('');
 
-  const [shopName, setShopName] = useState(state.settings.shopName);
-  const [maxTasks, setMaxTasks] = useState(String(state.settings.maxActiveTasksPerTech));
-  const [driveWebAppUrl, setDriveWebAppUrl] = useState(state.settings.driveWebAppUrl ?? '');
-  const [driveRootFolderId, setDriveRootFolderId] = useState(state.settings.driveRootFolderId ?? '');
+  const [settingsDraft, setSettingsDraft] = useState<{
+    shopName?: string;
+    maxTasks?: string;
+    driveWebAppUrl?: string;
+    driveRootFolderId?: string;
+  }>({});
+  const shopName = settingsDraft.shopName ?? state.settings.shopName;
+  const maxTasks = settingsDraft.maxTasks ?? String(state.settings.maxActiveTasksPerTech);
+  const driveWebAppUrl = settingsDraft.driveWebAppUrl ?? state.settings.driveWebAppUrl ?? '';
+  const driveRootFolderId = settingsDraft.driveRootFolderId ?? state.settings.driveRootFolderId ?? '';
 
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [auditFilter, setAuditFilter] = useState<'ALL' | 'ORDER' | 'PRODUCTION' | 'FINANCE' | 'SYSTEM'>('ALL');
@@ -98,6 +104,7 @@ export const AuditAndProfileScreen: React.FC = () => {
       driveWebAppUrl: driveWebAppUrl.trim() || null,
       driveRootFolderId: driveRootFolderId.trim() || null,
     });
+    setSettingsDraft({});
   };
 
   const handleCreateMember = (e: React.FormEvent) => {
@@ -311,7 +318,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                 <input
                   type="text"
                   value={shopName}
-                  onChange={(e) => setShopName(e.target.value)}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, shopName: e.target.value }))}
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
@@ -322,7 +329,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                   min={1}
                   max={10}
                   value={maxTasks}
-                  onChange={(e) => setMaxTasks(e.target.value)}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, maxTasks: e.target.value }))}
                   className="font-mono-num w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
               </div>
@@ -331,7 +338,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                 <input
                   type="url"
                   value={driveWebAppUrl}
-                  onChange={(e) => setDriveWebAppUrl(e.target.value)}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, driveWebAppUrl: e.target.value }))}
                   placeholder="https://script.google.com/macros/s/.../exec"
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />
@@ -341,7 +348,7 @@ export const AuditAndProfileScreen: React.FC = () => {
                 <input
                   type="text"
                   value={driveRootFolderId}
-                  onChange={(e) => setDriveRootFolderId(e.target.value)}
+                  onChange={(e) => setSettingsDraft((prev) => ({ ...prev, driveRootFolderId: e.target.value }))}
                   placeholder="1AbCdEf..."
                   className="w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2"
                 />

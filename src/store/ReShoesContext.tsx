@@ -598,28 +598,45 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const syncKvPatchToServer = useCallback(
-    (patch: Partial<PersistedState>) => {
-      if (!stateRef.current.activeMemberId) return;
+    (
+      patch: Partial<PersistedState>,
+      auditEntry?: { action: string; entityType: string; entityId: string; details: string },
+      actorOverrideId?: string
+    ) => {
+      const actorId = actorOverrideId ?? stateRef.current.activeMemberId;
+      if (!actorId) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       fetch('/api/state/sync', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-actor-id': stateRef.current.activeMemberId,
+          'x-actor-id': actorId,
         },
-        body: JSON.stringify({ patch }),
+        body: JSON.stringify({ patch, auditEntry }),
       })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: { snapshot?: Partial<PersistedState> } | null) => {
-          if (data?.snapshot) {
-            setLastSyncedAt(Date.now());
+        .then(async (r) => {
+          const data = (await r.json()) as {
+            snapshot?: Partial<PersistedState> & { serverTimestamp?: number };
+            error?: string;
+          };
+          if (!r.ok) {
+            throw new Error(data.error || `Gagal menyimpan perubahan (HTTP ${r.status}).`);
+          }
+          if (data.snapshot) {
+            applyServerSnapshot(data.snapshot);
+            setConnectionStatus('online');
           }
         })
-        .catch(() => {
-          // Offline or transient sync failure
+        .catch((err) => {
+          if (err instanceof Error && err.message) {
+            // Keep UI responsive; toast only when server explicitly returned an error
+            if (err.message.startsWith('Gagal')) {
+              setToasts((prev) => [...prev.slice(-3), { id: generateId('toast'), message: err.message, tone: 'error' }]);
+            }
+          }
         });
     },
-    []
+    [applyServerSnapshot]
   );
 
   const makeAudit = useCallback(
@@ -646,7 +663,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const loginAsMember = useCallback(
     (memberId: string, pinAttempt?: string) => {
-      const target = state.members.find((m) => m.id === memberId);
+      const target = stateRef.current.members.find((m) => m.id === memberId);
       if (!target || !target.active) {
         showToast('Akun workshop tidak aktif atau tidak ditemukan.', 'error');
         return false;
@@ -671,10 +688,19 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       setCurrentScreen(target.role === 'TECHNICIAN' ? 'production_queue' : 'dashboard');
       showToast(`Selamat datang, ${target.displayName}`, 'success');
-      void refreshFromServer();
+      syncKvPatchToServer(
+        {},
+        {
+          action: 'LOGIN',
+          entityType: 'WorkshopMember',
+          entityId: target.id,
+          details: `Masuk sebagai ${target.displayName} (${target.role})`,
+        },
+        target.id
+      );
       return true;
     },
-    [state.members, showToast, makeAudit, refreshFromServer]
+    [showToast, makeAudit, syncKvPatchToServer]
   );
 
   const logout = useCallback(() => {
@@ -729,7 +755,15 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ...prev.auditLogs,
         ],
       }));
-      syncKvPatchToServer({ members: nextMembers, invites: nextInvites });
+      syncKvPatchToServer(
+        { members: nextMembers, invites: nextInvites },
+        {
+          action: 'INVITE_MEMBER',
+          entityType: 'WorkshopMember',
+          entityId: id,
+          details: `Tambah akun ${newMember.displayName} (${newMember.slotCode})`,
+        }
+      );
       showToast(`Akun ${newMember.displayName} berhasil ditambahkan.`, 'success');
       return { ok: true };
     },
@@ -738,22 +772,21 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const toggleMemberActive = useCallback(
     (memberId: string) => {
-      setState((prev) => {
-        const members = prev.members.map((m) => (m.id === memberId ? { ...m, active: !m.active, updatedAt: Date.now() } : m));
-        syncKvPatchToServer({ members });
-        return { ...prev, members };
-      });
+      const now = Date.now();
+      const nextMembers = stateRef.current.members.map((m) =>
+        m.id === memberId ? { ...m, active: !m.active, updatedAt: now } : m
+      );
+      setState((prev) => ({ ...prev, members: nextMembers }));
+      syncKvPatchToServer({ members: nextMembers });
     },
     [syncKvPatchToServer]
   );
 
   const deleteInvite = useCallback(
     (inviteId: string) => {
-      setState((prev) => {
-        const invites = prev.invites.filter((i) => i.id !== inviteId);
-        syncKvPatchToServer({ invites });
-        return { ...prev, invites };
-      });
+      const nextInvites = stateRef.current.invites.filter((i) => i.id !== inviteId);
+      setState((prev) => ({ ...prev, invites: nextInvites }));
+      syncKvPatchToServer({ invites: nextInvites });
     },
     [syncKvPatchToServer]
   );
@@ -764,15 +797,21 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast('Tidak dapat menghapus akun yang sedang aktif.', 'warning');
         return;
       }
-      setState((prev) => {
-        const members = prev.members.filter((m) => m.id !== memberId);
-        syncKvPatchToServer({ members });
-        return {
-          ...prev,
-          members,
-          auditLogs: [makeAudit(prev, 'DELETE_MEMBER', 'WorkshopMember', memberId, 'Hapus akun slot workshop'), ...prev.auditLogs],
-        };
-      });
+      const nextMembers = stateRef.current.members.filter((m) => m.id !== memberId);
+      setState((prev) => ({
+        ...prev,
+        members: nextMembers,
+        auditLogs: [makeAudit(prev, 'DELETE_MEMBER', 'WorkshopMember', memberId, 'Hapus akun slot workshop'), ...prev.auditLogs],
+      }));
+      syncKvPatchToServer(
+        { members: nextMembers },
+        {
+          action: 'DELETE_MEMBER',
+          entityType: 'WorkshopMember',
+          entityId: memberId,
+          details: 'Hapus akun slot workshop',
+        }
+      );
     },
     [activeMember, makeAudit, showToast, syncKvPatchToServer]
   );
@@ -1060,104 +1099,54 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [apiRequest]);
 
   const generateMonthlyPayroll = useCallback(
-    (periodMonth: string) => {
-      const now = Date.now();
-      setState((prev) => {
-        const monthEarnings = prev.earnings.filter((e) => e.periodMonth === periodMonth);
-        if (monthEarnings.length === 0) return prev;
-
-        const byTech = new Map<string, TechnicianEarning[]>();
-        monthEarnings.forEach((e) => {
-          const list = byTech.get(e.technicianId) ?? [];
-          list.push(e);
-          byTech.set(e.technicianId, list);
-        });
-
-        const nextPayrolls = [...prev.payrolls];
-        const earningPayrollMap = new Map<string, string>();
-
-        byTech.forEach((list, techId) => {
-          const existingIdx = nextPayrolls.findIndex((p) => p.technicianId === techId && p.periodMonth === periodMonth);
-          const gross = list.reduce((a, b) => a + b.amountRp, 0);
-          const techName = list[0].technicianName;
-
-          if (existingIdx >= 0) {
-            const existing = nextPayrolls[existingIdx];
-            const net = Math.max(0, gross + existing.adjustmentTotalRp);
-            const outstanding = Math.max(0, net - existing.totalPaidRp);
-            nextPayrolls[existingIdx] = {
-              ...existing,
-              stageCount: list.length,
-              grossEarningsRp: gross,
-              outstandingRp: outstanding,
-              updatedAt: now,
-            };
-            list.forEach((e) => earningPayrollMap.set(e.id, existing.id));
-          } else {
-            const pid = generateId('pay');
-            nextPayrolls.unshift({
-              id: pid,
-              technicianId: techId,
-              technicianName: techName,
-              periodMonth,
-              stageCount: list.length,
-              grossEarningsRp: gross,
-              adjustmentTotalRp: 0,
-              totalPaidRp: 0,
-              outstandingRp: gross,
-              status: 'DRAFT',
-              approvedById: null,
-              createdAt: now,
-              updatedAt: now,
-            });
-            list.forEach((e) => earningPayrollMap.set(e.id, pid));
-          }
-        });
-
-        const nextEarnings = prev.earnings.map((e) =>
-          earningPayrollMap.has(e.id) ? { ...e, payrollId: earningPayrollMap.get(e.id) ?? e.payrollId } : e
-        );
-        syncKvPatchToServer({ payrolls: nextPayrolls });
-
-        return {
-          ...prev,
-          payrolls: nextPayrolls,
-          earnings: nextEarnings,
-          auditLogs: [
-            makeAudit(prev, 'GENERATE_PAYROLL', 'Payroll', periodMonth, `Generate payroll periode ${periodMonth}`),
-            ...prev.auditLogs,
-          ],
-        };
+    async (periodMonth: string) => {
+      const res = await apiRequest<{ generatedCount: number }>('/api/payroll/generate', {
+        method: 'POST',
+        body: { periodMonth },
       });
+      if (!res.ok) {
+        showToast(res.error || `Gagal generate payroll periode ${periodMonth}.`, 'error');
+        return;
+      }
+      if ((res.data?.generatedCount ?? 0) === 0) {
+        showToast(`Belum ada upah teknisi yang terbit pada periode ${periodMonth}.`, 'warning');
+        return;
+      }
       showToast(`Payroll periode ${periodMonth} berhasil digenerate/diperbarui.`, 'success');
     },
-    [makeAudit, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
   const advancePayrollStatus = useCallback(
     (payrollId: string, nextStatus: PayrollStatus) => {
       const now = Date.now();
-      setState((prev) => {
-        const payrolls = prev.payrolls.map((p) =>
-          p.id === payrollId
-            ? {
-                ...p,
-                status: nextStatus,
-                approvedById: nextStatus === 'APPROVED' ? activeMember?.id ?? p.approvedById : p.approvedById,
-                updatedAt: now,
-              }
-            : p
-        );
-        syncKvPatchToServer({ payrolls });
-        return {
-          ...prev,
-          payrolls,
-          auditLogs: [
-            makeAudit(prev, 'UPDATE_PAYROLL_STATUS', 'Payroll', payrollId, `Status payroll -> ${nextStatus}`),
-            ...prev.auditLogs,
-          ],
-        };
-      });
+      const nextPayrolls = stateRef.current.payrolls.map((p) =>
+        p.id === payrollId
+          ? {
+              ...p,
+              status: nextStatus,
+              approvedById: nextStatus === 'APPROVED' ? activeMember?.id ?? p.approvedById : p.approvedById,
+              updatedAt: now,
+            }
+          : p
+      );
+      setState((prev) => ({
+        ...prev,
+        payrolls: nextPayrolls,
+        auditLogs: [
+          makeAudit(prev, 'UPDATE_PAYROLL_STATUS', 'Payroll', payrollId, `Status payroll -> ${nextStatus}`),
+          ...prev.auditLogs,
+        ],
+      }));
+      syncKvPatchToServer(
+        { payrolls: nextPayrolls },
+        {
+          action: 'UPDATE_PAYROLL_STATUS',
+          entityType: 'Payroll',
+          entityId: payrollId,
+          details: `Status payroll -> ${nextStatus}`,
+        }
+      );
       showToast(`Status payroll diperbarui ke ${nextStatus}.`, 'success');
     },
     [activeMember, makeAudit, showToast, syncKvPatchToServer]
@@ -1166,122 +1155,92 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const addFinancialAdjustment = useCallback(
     (payrollId: string, amountRp: number, reason: string) => {
       const now = Date.now();
-      setState((prev) => {
-        const payroll = prev.payrolls.find((p) => p.id === payrollId);
-        if (!payroll) return prev;
-        const adj: FinancialAdjustment = {
-          id: generateId('adj'),
-          payrollId,
-          technicianId: payroll.technicianId,
-          technicianName: payroll.technicianName,
-          periodMonth: payroll.periodMonth,
-          amountRp,
-          reason: reason.trim(),
-          createdById: activeMember?.id ?? 'system',
-          createdByName: activeMember?.displayName ?? 'Owner',
-          createdAt: now,
-        };
-        const newAdjTotal = payroll.adjustmentTotalRp + amountRp;
-        const net = Math.max(0, payroll.grossEarningsRp + newAdjTotal);
-        const outstanding = Math.max(0, net - payroll.totalPaidRp);
-        const adjustments = [adj, ...prev.adjustments];
-        const payrolls = prev.payrolls.map((p) =>
-          p.id === payrollId ? { ...p, adjustmentTotalRp: newAdjTotal, outstandingRp: outstanding, updatedAt: now } : p
-        );
-        syncKvPatchToServer({ adjustments, payrolls });
-        return {
-          ...prev,
-          adjustments,
-          payrolls,
-          auditLogs: [
-            makeAudit(prev, 'PAYROLL_ADJUSTMENT', 'Payroll', payrollId, `${payroll.technicianName} adjustment Rp${amountRp.toLocaleString('id-ID')} (${reason})`),
-            ...prev.auditLogs,
-          ],
-        };
-      });
+      const payroll = stateRef.current.payrolls.find((p) => p.id === payrollId);
+      if (!payroll) return;
+      const adj: FinancialAdjustment = {
+        id: generateId('adj'),
+        payrollId,
+        technicianId: payroll.technicianId,
+        technicianName: payroll.technicianName,
+        periodMonth: payroll.periodMonth,
+        amountRp,
+        reason: reason.trim(),
+        createdById: activeMember?.id ?? 'system',
+        createdByName: activeMember?.displayName ?? 'Owner',
+        createdAt: now,
+      };
+      const newAdjTotal = payroll.adjustmentTotalRp + amountRp;
+      const net = Math.max(0, payroll.grossEarningsRp + newAdjTotal);
+      const outstanding = Math.max(0, net - payroll.totalPaidRp);
+      const nextAdjustments = [adj, ...stateRef.current.adjustments];
+      const nextPayrolls = stateRef.current.payrolls.map((p) =>
+        p.id === payrollId ? { ...p, adjustmentTotalRp: newAdjTotal, outstandingRp: outstanding, updatedAt: now } : p
+      );
+      const details = `${payroll.technicianName} adjustment Rp${amountRp.toLocaleString('id-ID')} (${reason})`;
+      setState((prev) => ({
+        ...prev,
+        adjustments: nextAdjustments,
+        payrolls: nextPayrolls,
+        auditLogs: [makeAudit(prev, 'PAYROLL_ADJUSTMENT', 'Payroll', payrollId, details), ...prev.auditLogs],
+      }));
+      syncKvPatchToServer(
+        { adjustments: nextAdjustments, payrolls: nextPayrolls },
+        {
+          action: 'PAYROLL_ADJUSTMENT',
+          entityType: 'Payroll',
+          entityId: payrollId,
+          details,
+        }
+      );
       showToast('Penyesuaian (bonus/potongan) payroll dicatat.', 'success');
     },
     [activeMember, makeAudit, showToast, syncKvPatchToServer]
   );
 
   const recordPayrollPayment = useCallback<ReShoesContextValue['recordPayrollPayment']>(
-    (params) => {
-      const now = Date.now();
-      setState((prev) => {
-        const payroll = prev.payrolls.find((p) => p.id === params.payrollId);
-        if (!payroll) return prev;
-        const pay: PayrollPayment = {
-          id: generateId('ppay'),
-          payrollId: payroll.id,
-          technicianId: payroll.technicianId,
-          technicianName: payroll.technicianName,
-          periodMonth: payroll.periodMonth,
-          amountRp: params.amountRp,
-          method: params.method,
-          referenceNote: params.referenceNote?.trim() || null,
-          receiptImageDataUrl: params.receiptImageDataUrl ?? null,
-          recordedById: activeMember?.id ?? 'system',
-          recordedByName: activeMember?.displayName ?? 'Owner',
-          createdAt: now,
-        };
-        const nextPaid = payroll.totalPaidRp + params.amountRp;
-        const net = Math.max(0, payroll.grossEarningsRp + payroll.adjustmentTotalRp);
-        const nextOutstanding = Math.max(0, net - nextPaid);
-        const nextStatus: PayrollStatus = nextOutstanding <= 0 ? 'PAID' : 'PARTIALLY_PAID';
-        const payrollPayments = [pay, ...prev.payrollPayments];
-        const payrolls = prev.payrolls.map((p) =>
-          p.id === payroll.id
-            ? { ...p, totalPaidRp: nextPaid, outstandingRp: nextOutstanding, status: nextStatus, updatedAt: now }
-            : p
-        );
-        syncKvPatchToServer({ payrollPayments, payrolls });
-
-        return {
-          ...prev,
-          payrollPayments,
-          payrolls,
-          earnings: prev.earnings.map((e) =>
-            e.technicianId === payroll.technicianId && e.periodMonth === payroll.periodMonth
-              ? { ...e, paidStatus: nextOutstanding <= 0 ? 'PAID' : 'PARTIALLY_PAID' }
-              : e
-          ),
-          auditLogs: [
-            makeAudit(
-              prev,
-              'PAYROLL_PAYMENT',
-              'Payroll',
-              payroll.id,
-              `Bayar ${payroll.technicianName} Rp${params.amountRp.toLocaleString('id-ID')} (${params.method})`
-            ),
-            ...prev.auditLogs,
-          ],
-        };
+    async (params) => {
+      const res = await apiRequest('/api/payroll/payment', {
+        method: 'POST',
+        body: params,
       });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mencatat pembayaran gaji teknisi.', 'error');
+        return;
+      }
       showToast('Pembayaran gaji teknisi berhasil dicatat.', 'success');
     },
-    [activeMember, makeAudit, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
   const saveServiceTemplate = useCallback(
     (template: ServiceTemplate) => {
       const now = Date.now();
-      setState((prev) => {
-        const exists = prev.templates.some((t) => t.id === template.id);
-        const nextTpl: ServiceTemplate = {
-          ...template,
-          version: exists ? template.version + 1 : template.version,
-          updatedAt: now,
-        };
-        const templates = exists
-          ? prev.templates.map((t) => (t.id === template.id ? nextTpl : t))
-          : [...prev.templates, nextTpl];
-        syncKvPatchToServer({ templates });
-        return {
-          ...prev,
-          templates,
-          auditLogs: [makeAudit(prev, 'SAVE_TEMPLATE', 'ServiceTemplate', template.id, `Simpan template ${template.name}`), ...prev.auditLogs],
-        };
-      });
+      const exists = stateRef.current.templates.some((t) => t.id === template.id);
+      const nextTpl: ServiceTemplate = {
+        ...template,
+        version: exists ? template.version + 1 : template.version,
+        updatedAt: now,
+      };
+      const nextTemplates = exists
+        ? stateRef.current.templates.map((t) => (t.id === template.id ? nextTpl : t))
+        : [...stateRef.current.templates, nextTpl];
+      setState((prev) => ({
+        ...prev,
+        templates: nextTemplates,
+        auditLogs: [
+          makeAudit(prev, 'SAVE_TEMPLATE', 'ServiceTemplate', template.id, `Simpan template ${template.name}`),
+          ...prev.auditLogs,
+        ],
+      }));
+      syncKvPatchToServer(
+        { templates: nextTemplates },
+        {
+          action: 'SAVE_TEMPLATE',
+          entityType: 'ServiceTemplate',
+          entityId: template.id,
+          details: `Simpan template ${template.name}`,
+        }
+      );
       showToast(`Template layanan ${template.name} disimpan.`, 'success');
     },
     [makeAudit, showToast, syncKvPatchToServer]
@@ -1289,19 +1248,28 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const saveCatalogItem = useCallback(
     (item: MasterServiceItem) => {
-      setState((prev) => {
-        const exists = prev.catalogItems.some((c) => c.catalogCode === item.catalogCode);
-        const next = (exists
-          ? prev.catalogItems.map((c) => (c.catalogCode === item.catalogCode ? item : c))
-          : [...prev.catalogItems, item]
-        ).sort((a, b) => a.sortOrder - b.sortOrder);
-        syncKvPatchToServer({ catalogItems: next });
-        return {
-          ...prev,
-          catalogItems: next,
-          auditLogs: [makeAudit(prev, 'SAVE_CATALOG', 'MasterServiceItem', item.catalogCode, `Simpan item katalog ${item.displayName}`), ...prev.auditLogs],
-        };
-      });
+      const exists = stateRef.current.catalogItems.some((c) => c.catalogCode === item.catalogCode);
+      const next = (exists
+        ? stateRef.current.catalogItems.map((c) => (c.catalogCode === item.catalogCode ? item : c))
+        : [...stateRef.current.catalogItems, item]
+      ).sort((a, b) => a.sortOrder - b.sortOrder);
+      setState((prev) => ({
+        ...prev,
+        catalogItems: next,
+        auditLogs: [
+          makeAudit(prev, 'SAVE_CATALOG', 'MasterServiceItem', item.catalogCode, `Simpan item katalog ${item.displayName}`),
+          ...prev.auditLogs,
+        ],
+      }));
+      syncKvPatchToServer(
+        { catalogItems: next },
+        {
+          action: 'SAVE_CATALOG',
+          entityType: 'MasterServiceItem',
+          entityId: item.catalogCode,
+          details: `Simpan item katalog ${item.displayName}`,
+        }
+      );
       showToast(`Item katalog "${item.displayName}" disimpan.`, 'success');
     },
     [makeAudit, showToast, syncKvPatchToServer]
@@ -1309,11 +1277,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteCatalogItem = useCallback(
     (catalogCode: string) => {
-      setState((prev) => {
-        const catalogItems = prev.catalogItems.filter((c) => c.catalogCode !== catalogCode);
-        syncKvPatchToServer({ catalogItems });
-        return { ...prev, catalogItems };
-      });
+      const next = stateRef.current.catalogItems.filter((c) => c.catalogCode !== catalogCode);
+      setState((prev) => ({ ...prev, catalogItems: next }));
+      syncKvPatchToServer({ catalogItems: next });
       showToast('Item katalog dihapus.', 'info');
     },
     [showToast, syncKvPatchToServer]
@@ -1322,19 +1288,25 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const saveInventoryItem = useCallback(
     (item: InventoryItem) => {
       const now = Date.now();
-      setState((prev) => {
-        const exists = prev.inventoryItems.some((i) => i.id === item.id);
-        const nextItem = { ...item, updatedAt: now };
-        const inventoryItems = exists
-          ? prev.inventoryItems.map((i) => (i.id === item.id ? nextItem : i))
-          : [...prev.inventoryItems, nextItem];
-        syncKvPatchToServer({ inventoryItems });
-        return {
-          ...prev,
-          inventoryItems,
-          auditLogs: [makeAudit(prev, 'SAVE_INVENTORY', 'InventoryItem', item.id, `Simpan SKU ${item.name}`), ...prev.auditLogs],
-        };
-      });
+      const exists = stateRef.current.inventoryItems.some((i) => i.id === item.id);
+      const nextItem = { ...item, updatedAt: now };
+      const nextInventoryItems = exists
+        ? stateRef.current.inventoryItems.map((i) => (i.id === item.id ? nextItem : i))
+        : [...stateRef.current.inventoryItems, nextItem];
+      setState((prev) => ({
+        ...prev,
+        inventoryItems: nextInventoryItems,
+        auditLogs: [makeAudit(prev, 'SAVE_INVENTORY', 'InventoryItem', item.id, `Simpan SKU ${item.name}`), ...prev.auditLogs],
+      }));
+      syncKvPatchToServer(
+        { inventoryItems: nextInventoryItems },
+        {
+          action: 'SAVE_INVENTORY',
+          entityType: 'InventoryItem',
+          entityId: item.id,
+          details: `Simpan SKU ${item.name}`,
+        }
+      );
       showToast(`SKU "${item.name}" disimpan.`, 'success');
     },
     [makeAudit, showToast, syncKvPatchToServer]
@@ -1343,51 +1315,55 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const recordInventoryMovement = useCallback<ReShoesContextValue['recordInventoryMovement']>(
     (params) => {
       const now = Date.now();
-      setState((prev) => {
-        const item = prev.inventoryItems.find((i) => i.id === params.itemId);
-        if (!item) return prev;
-        const delta =
-          params.movementType === 'STOCK_OUT_MANUAL' || params.movementType === 'STOCK_OUT_ORDER'
-            ? -Math.abs(params.quantity)
-            : params.movementType === 'ADJUSTMENT'
-              ? params.quantity - item.currentStock
-              : Math.abs(params.quantity);
+      const item = stateRef.current.inventoryItems.find((i) => i.id === params.itemId);
+      if (!item) return;
+      const delta =
+        params.movementType === 'STOCK_OUT_MANUAL' || params.movementType === 'STOCK_OUT_ORDER'
+          ? -Math.abs(params.quantity)
+          : params.movementType === 'ADJUSTMENT'
+            ? params.quantity - item.currentStock
+            : Math.abs(params.quantity);
 
-        const after = params.movementType === 'ADJUSTMENT' ? params.quantity : item.currentStock + delta;
+      const after = params.movementType === 'ADJUSTMENT' ? params.quantity : item.currentStock + delta;
 
-        const mov: InventoryMovement = {
-          id: generateId('mov'),
-          itemId: item.id,
-          itemName: item.name,
-          movementType: params.movementType,
-          quantityDelta: delta,
-          stockBefore: item.currentStock,
-          stockAfter: after,
-          unitCostRp: params.unitCostRp ?? item.unitCostRp,
-          notes: params.notes?.trim() || null,
-          actorUid: activeMember?.id ?? 'system',
-          actorName: activeMember?.displayName ?? 'Admin',
-          createdAt: now,
-        };
+      const mov: InventoryMovement = {
+        id: generateId('mov'),
+        itemId: item.id,
+        itemName: item.name,
+        movementType: params.movementType,
+        quantityDelta: delta,
+        stockBefore: item.currentStock,
+        stockAfter: after,
+        unitCostRp: params.unitCostRp ?? item.unitCostRp,
+        notes: params.notes?.trim() || null,
+        actorUid: activeMember?.id ?? 'system',
+        actorName: activeMember?.displayName ?? 'Admin',
+        createdAt: now,
+      };
 
-        const inventoryItems = prev.inventoryItems.map((i) =>
-          i.id === item.id
-            ? { ...i, currentStock: after, unitCostRp: params.unitCostRp ?? i.unitCostRp, updatedAt: now }
-            : i
-        );
-        const inventoryMovements = [mov, ...prev.inventoryMovements];
-        syncKvPatchToServer({ inventoryItems, inventoryMovements });
+      const nextInventoryItems = stateRef.current.inventoryItems.map((i) =>
+        i.id === item.id
+          ? { ...i, currentStock: after, unitCostRp: params.unitCostRp ?? i.unitCostRp, updatedAt: now }
+          : i
+      );
+      const nextInventoryMovements = [mov, ...stateRef.current.inventoryMovements];
+      const details = `${item.name} ${params.movementType}: ${delta >= 0 ? `+${delta}` : delta}`;
 
-        return {
-          ...prev,
-          inventoryItems,
-          inventoryMovements,
-          auditLogs: [
-            makeAudit(prev, 'INVENTORY_MOVEMENT', 'InventoryItem', item.id, `${item.name} ${params.movementType}: ${delta >= 0 ? `+${delta}` : delta}`),
-            ...prev.auditLogs,
-          ],
-        };
-      });
+      setState((prev) => ({
+        ...prev,
+        inventoryItems: nextInventoryItems,
+        inventoryMovements: nextInventoryMovements,
+        auditLogs: [makeAudit(prev, 'INVENTORY_MOVEMENT', 'InventoryItem', item.id, details), ...prev.auditLogs],
+      }));
+      syncKvPatchToServer(
+        { inventoryItems: nextInventoryItems, inventoryMovements: nextInventoryMovements },
+        {
+          action: 'INVENTORY_MOVEMENT',
+          entityType: 'InventoryItem',
+          entityId: item.id,
+          details,
+        }
+      );
       showToast('Mutasi stok persediaan dicatat.', 'success');
     },
     [activeMember, makeAudit, showToast, syncKvPatchToServer]
@@ -1395,11 +1371,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteInventoryItem = useCallback(
     (itemId: string) => {
-      setState((prev) => {
-        const inventoryItems = prev.inventoryItems.filter((i) => i.id !== itemId);
-        syncKvPatchToServer({ inventoryItems });
-        return { ...prev, inventoryItems };
-      });
+      const next = stateRef.current.inventoryItems.filter((i) => i.id !== itemId);
+      setState((prev) => ({ ...prev, inventoryItems: next }));
+      syncKvPatchToServer({ inventoryItems: next });
       showToast('Item persediaan dihapus.', 'info');
     },
     [showToast, syncKvPatchToServer]
@@ -1408,19 +1382,28 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const saveTechnician = useCallback(
     (tech: Technician) => {
       const now = Date.now();
-      setState((prev) => {
-        const exists = prev.technicians.some((t) => t.id === tech.id);
-        const nextTech = { ...tech, updatedAt: now };
-        const technicians = exists
-          ? prev.technicians.map((t) => (t.id === tech.id ? nextTech : t))
-          : [...prev.technicians, nextTech];
-        syncKvPatchToServer({ technicians });
-        return {
-          ...prev,
-          technicians,
-          auditLogs: [makeAudit(prev, 'SAVE_TECHNICIAN', 'Technician', tech.id, `Simpan profil teknisi ${tech.name}`), ...prev.auditLogs],
-        };
-      });
+      const exists = stateRef.current.technicians.some((t) => t.id === tech.id);
+      const nextTech = { ...tech, updatedAt: now };
+      const nextTechnicians = exists
+        ? stateRef.current.technicians.map((t) => (t.id === tech.id ? nextTech : t))
+        : [...stateRef.current.technicians, nextTech];
+      setState((prev) => ({
+        ...prev,
+        technicians: nextTechnicians,
+        auditLogs: [
+          makeAudit(prev, 'SAVE_TECHNICIAN', 'Technician', tech.id, `Simpan profil teknisi ${tech.name}`),
+          ...prev.auditLogs,
+        ],
+      }));
+      syncKvPatchToServer(
+        { technicians: nextTechnicians },
+        {
+          action: 'SAVE_TECHNICIAN',
+          entityType: 'Technician',
+          entityId: tech.id,
+          details: `Simpan profil teknisi ${tech.name}`,
+        }
+      );
       showToast(`Profil teknisi ${tech.name} disimpan.`, 'success');
     },
     [makeAudit, showToast, syncKvPatchToServer]
@@ -1428,11 +1411,17 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const updateSystemSettings = useCallback(
     (patch: Partial<SystemSettings>) => {
-      setState((prev) => {
-        const settings = { ...prev.settings, ...patch, updatedAt: Date.now() };
-        syncKvPatchToServer({ settings });
-        return { ...prev, settings };
-      });
+      const nextSettings = { ...stateRef.current.settings, ...patch, updatedAt: Date.now() };
+      setState((prev) => ({ ...prev, settings: nextSettings }));
+      syncKvPatchToServer(
+        { settings: nextSettings },
+        {
+          action: 'UPDATE_SETTINGS',
+          entityType: 'SystemSettings',
+          entityId: nextSettings.id,
+          details: `Perbarui konfigurasi workshop (${nextSettings.shopName})`,
+        }
+      );
       showToast('Pengaturan workshop disimpan.', 'success');
     },
     [showToast, syncKvPatchToServer]
@@ -1440,15 +1429,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const savePrinterSettings = useCallback(
     (printerSettings: PrinterReceiptSettings) => {
-      setState((prev) => {
-        const nextPrinter = {
-          ...printerSettings,
-          updatedById: activeMember?.id ?? 'system',
-          updatedAt: Date.now(),
-        };
-        syncKvPatchToServer({ printerSettings: nextPrinter });
-        return { ...prev, printerSettings: nextPrinter };
-      });
+      const nextPrinter = {
+        ...printerSettings,
+        updatedById: activeMember?.id ?? 'system',
+        updatedAt: Date.now(),
+      };
+      setState((prev) => ({ ...prev, printerSettings: nextPrinter }));
+      syncKvPatchToServer({ printerSettings: nextPrinter });
       showToast('Konfigurasi printer & kwitansi disimpan.', 'success');
     },
     [activeMember, showToast, syncKvPatchToServer]
@@ -1456,15 +1443,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const saveWhatsAppTemplate = useCallback(
     (tpl: WhatsAppTemplate) => {
-      setState((prev) => {
-        const whatsappTemplates = prev.whatsappTemplates.map((w) =>
-          w.templateKey === tpl.templateKey
-            ? { ...tpl, updatedById: activeMember?.id ?? 'system', updatedAt: Date.now() }
-            : w
-        );
-        syncKvPatchToServer({ whatsappTemplates });
-        return { ...prev, whatsappTemplates };
-      });
+      const nextTemplates = stateRef.current.whatsappTemplates.map((w) =>
+        w.templateKey === tpl.templateKey
+          ? { ...tpl, updatedById: activeMember?.id ?? 'system', updatedAt: Date.now() }
+          : w
+      );
+      setState((prev) => ({ ...prev, whatsappTemplates: nextTemplates }));
+      syncKvPatchToServer({ whatsappTemplates: nextTemplates });
       showToast(`Template WhatsApp "${tpl.title}" diperbarui.`, 'success');
     },
     [activeMember, showToast, syncKvPatchToServer]
@@ -1479,24 +1464,20 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         sentByName: activeMember?.displayName ?? 'Admin',
         createdAt: Date.now(),
       };
-      setState((prev) => {
-        const whatsappLogs = [entry, ...prev.whatsappLogs];
-        syncKvPatchToServer({ whatsappLogs });
-        return { ...prev, whatsappLogs };
-      });
+      const nextLogs = [entry, ...stateRef.current.whatsappLogs];
+      setState((prev) => ({ ...prev, whatsappLogs: nextLogs }));
+      syncKvPatchToServer({ whatsappLogs: nextLogs });
     },
     [activeMember, syncKvPatchToServer]
   );
 
   const approvePendingWhatsAppLog = useCallback(
     (logId: string) => {
-      setState((prev) => {
-        const whatsappLogs = prev.whatsappLogs.map((l) =>
-          l.id === logId ? { ...l, status: 'OPENED_IN_WHATSAPP' as WhatsAppDeliveryStatus } : l
-        );
-        syncKvPatchToServer({ whatsappLogs });
-        return { ...prev, whatsappLogs };
-      });
+      const nextLogs = stateRef.current.whatsappLogs.map((l) =>
+        l.id === logId ? { ...l, status: 'OPENED_IN_WHATSAPP' as WhatsAppDeliveryStatus } : l
+      );
+      setState((prev) => ({ ...prev, whatsappLogs: nextLogs }));
+      syncKvPatchToServer({ whatsappLogs: nextLogs });
       showToast('Log pesan WhatsApp disetujui.', 'success');
     },
     [showToast, syncKvPatchToServer]
@@ -1553,15 +1534,21 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         createdAt: now,
         updatedAt: now,
       };
-      setState((prev) => {
-        const archiveBatches = [batch, ...prev.archiveBatches];
-        syncKvPatchToServer({ archiveBatches });
-        return {
-          ...prev,
-          archiveBatches,
-          auditLogs: [makeAudit(prev, 'GENERATE_ARCHIVE', 'ArchiveBatch', batchId, `Buat arsip ${batch.periodLabel}`), ...prev.auditLogs],
-        };
-      });
+      const nextBatches = [batch, ...stateRef.current.archiveBatches];
+      setState((prev) => ({
+        ...prev,
+        archiveBatches: nextBatches,
+        auditLogs: [makeAudit(prev, 'GENERATE_ARCHIVE', 'ArchiveBatch', batchId, `Buat arsip ${batch.periodLabel}`), ...prev.auditLogs],
+      }));
+      syncKvPatchToServer(
+        { archiveBatches: nextBatches },
+        {
+          action: 'GENERATE_ARCHIVE',
+          entityType: 'ArchiveBatch',
+          entityId: batchId,
+          details: `Buat arsip ${batch.periodLabel}`,
+        }
+      );
       showToast(`Batch arsip ${batch.periodLabel} dibuat.`, 'success');
       return batch;
     },
@@ -1570,13 +1557,11 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const verifyArchiveBatch = useCallback(
     (batchId: string) => {
-      setState((prev) => {
-        const archiveBatches = prev.archiveBatches.map((b) =>
-          b.id === batchId ? { ...b, status: 'VERIFIED' as const, updatedAt: Date.now() } : b
-        );
-        syncKvPatchToServer({ archiveBatches });
-        return { ...prev, archiveBatches };
-      });
+      const nextBatches = stateRef.current.archiveBatches.map((b) =>
+        b.id === batchId ? { ...b, status: 'VERIFIED' as const, updatedAt: Date.now() } : b
+      );
+      setState((prev) => ({ ...prev, archiveBatches: nextBatches }));
+      syncKvPatchToServer({ archiveBatches: nextBatches });
       showToast('Hash integritas arsip terverifikasi.', 'success');
     },
     [showToast, syncKvPatchToServer]
@@ -1584,59 +1569,29 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const approveArchiveBatch = useCallback(
     (batchId: string) => {
-      setState((prev) => {
-        const archiveBatches = prev.archiveBatches.map((b) =>
-          b.id === batchId ? { ...b, status: 'APPROVED' as const, approvedById: activeMember?.id ?? 'acc_owner', updatedAt: Date.now() } : b
-        );
-        syncKvPatchToServer({ archiveBatches });
-        return { ...prev, archiveBatches };
-      });
+      const nextBatches = stateRef.current.archiveBatches.map((b) =>
+        b.id === batchId ? { ...b, status: 'APPROVED' as const, approvedById: activeMember?.id ?? 'acc_owner', updatedAt: Date.now() } : b
+      );
+      setState((prev) => ({ ...prev, archiveBatches: nextBatches }));
+      syncKvPatchToServer({ archiveBatches: nextBatches });
       showToast('Batch arsip disetujui Owner.', 'success');
     },
     [activeMember, showToast, syncKvPatchToServer]
   );
 
   const executeArchiveReset = useCallback(
-    (batchId: string) => {
-      const now = Date.now();
-      setState((prev) => {
-        const completedOrderIds = new Set(prev.orders.filter((o) => !o.archived && o.status === 'COMPLETED').map((o) => o.id));
-        const archiveBatches = prev.archiveBatches.map((b) =>
-          b.id === batchId ? { ...b, status: 'RESET_EXECUTED' as const, updatedAt: now } : b
-        );
-        const settings = {
-          ...prev.settings,
-          lastArchivePeriod: prev.archiveBatches.find((b) => b.id === batchId)?.periodLabel ?? prev.settings.lastArchivePeriod,
-        };
-        syncKvPatchToServer({ archiveBatches, settings });
-        return {
-          ...prev,
-          orders: prev.orders.map((o) =>
-            completedOrderIds.has(o.id) ? { ...o, archived: true, status: 'ARCHIVED', archiveBatchId: batchId, updatedAt: now } : o
-          ),
-          shoes: prev.shoes.map((s) =>
-            completedOrderIds.has(s.orderId) ? { ...s, archived: true, status: 'ARCHIVED', archiveBatchId: batchId, updatedAt: now } : s
-          ),
-          assignments: prev.assignments.map((a) =>
-            completedOrderIds.has(a.orderId) ? { ...a, archived: true, status: 'ARCHIVED', archiveBatchId: batchId, updatedAt: now } : a
-          ),
-          archiveBatches,
-          settings,
-          auditLogs: [
-            makeAudit(
-              prev,
-              'EXECUTE_ARCHIVE_RESET',
-              'ArchiveBatch',
-              batchId,
-              `Reset operasional ${completedOrderIds.size} order selesai (data keuangan tetap utuh)`
-            ),
-            ...prev.auditLogs,
-          ],
-        };
+    async (batchId: string) => {
+      const res = await apiRequest('/api/archive/execute-reset', {
+        method: 'POST',
+        body: { batchId },
       });
+      if (!res.ok) {
+        showToast(res.error || 'Gagal mengeksekusi reset arsip.', 'error');
+        return;
+      }
       showToast('Reset operasional selesai. Data akrual & P&L Owner tetap terjaga.', 'success');
     },
-    [makeAudit, showToast, syncKvPatchToServer]
+    [apiRequest, showToast]
   );
 
   const executeMonthlyBatchReset = useCallback(
@@ -1685,41 +1640,45 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const saveOpex = useCallback<ReShoesContextValue['saveOpex']>(
     (opex) => {
       const now = Date.now();
-      setState((prev) => {
-        const exists = opex.id ? prev.operatingExpenses.some((x) => x.id === opex.id) : false;
-        const id = opex.id || generateId('opex');
-        const nextRow: OperatingExpense = {
-          id,
-          expenseDateMillis: opex.expenseDateMillis,
-          categoryCode: opex.categoryCode,
-          categoryName: opex.categoryName,
-          title: opex.title.trim(),
-          description: opex.description?.trim() || null,
-          amountRp: Math.max(0, opex.amountRp),
-          paymentMethod: opex.paymentMethod,
-          vendorName: opex.vendorName?.trim() || null,
-          paymentAccount: opex.paymentAccount?.trim() || null,
-          receiptImageDataUrl: opex.receiptImageDataUrl ?? null,
-          status: opex.status,
-          createdById: activeMember?.id ?? 'acc_owner',
-          createdByName: activeMember?.displayName ?? 'Owner ReShoes',
-          approvedById: opex.status === 'APPROVED' ? activeMember?.id ?? 'acc_owner' : null,
-          createdAt: now,
-          updatedAt: now,
-        };
-        const operatingExpenses = exists
-          ? prev.operatingExpenses.map((x) => (x.id === id ? { ...x, ...nextRow, createdAt: x.createdAt } : x))
-          : [nextRow, ...prev.operatingExpenses];
-        syncKvPatchToServer({ operatingExpenses });
-        return {
-          ...prev,
-          operatingExpenses,
-          auditLogs: [
-            makeAudit(prev, 'SAVE_OPEX', 'OperatingExpense', id, `OPEX "${nextRow.title}" Rp${nextRow.amountRp.toLocaleString('id-ID')} (${nextRow.status})`),
-            ...prev.auditLogs,
-          ],
-        };
-      });
+      const exists = opex.id ? stateRef.current.operatingExpenses.some((x) => x.id === opex.id) : false;
+      const id = opex.id || generateId('opex');
+      const nextRow: OperatingExpense = {
+        id,
+        expenseDateMillis: opex.expenseDateMillis,
+        categoryCode: opex.categoryCode,
+        categoryName: opex.categoryName,
+        title: opex.title.trim(),
+        description: opex.description?.trim() || null,
+        amountRp: Math.max(0, opex.amountRp),
+        paymentMethod: opex.paymentMethod,
+        vendorName: opex.vendorName?.trim() || null,
+        paymentAccount: opex.paymentAccount?.trim() || null,
+        receiptImageDataUrl: opex.receiptImageDataUrl ?? null,
+        status: opex.status,
+        createdById: activeMember?.id ?? 'acc_owner',
+        createdByName: activeMember?.displayName ?? 'Owner ReShoes',
+        approvedById: opex.status === 'APPROVED' ? activeMember?.id ?? 'acc_owner' : null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const nextOpex = exists
+        ? stateRef.current.operatingExpenses.map((x) => (x.id === id ? { ...x, ...nextRow, createdAt: x.createdAt } : x))
+        : [nextRow, ...stateRef.current.operatingExpenses];
+      const details = `OPEX "${nextRow.title}" Rp${nextRow.amountRp.toLocaleString('id-ID')} (${nextRow.status})`;
+      setState((prev) => ({
+        ...prev,
+        operatingExpenses: nextOpex,
+        auditLogs: [makeAudit(prev, 'SAVE_OPEX', 'OperatingExpense', id, details), ...prev.auditLogs],
+      }));
+      syncKvPatchToServer(
+        { operatingExpenses: nextOpex },
+        {
+          action: 'SAVE_OPEX',
+          entityType: 'OperatingExpense',
+          entityId: id,
+          details,
+        }
+      );
       showToast('Biaya operasional (OPEX) disimpan.', 'success');
     },
     [activeMember, makeAudit, showToast, syncKvPatchToServer]
@@ -1727,15 +1686,13 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const updateOpexStatus = useCallback(
     (opexId: string, status: OpexStatus) => {
-      setState((prev) => {
-        const operatingExpenses = prev.operatingExpenses.map((x) =>
-          x.id === opexId
-            ? { ...x, status, approvedById: status === 'APPROVED' ? activeMember?.id ?? 'acc_owner' : x.approvedById, updatedAt: Date.now() }
-            : x
-        );
-        syncKvPatchToServer({ operatingExpenses });
-        return { ...prev, operatingExpenses };
-      });
+      const nextOpex = stateRef.current.operatingExpenses.map((x) =>
+        x.id === opexId
+          ? { ...x, status, approvedById: status === 'APPROVED' ? activeMember?.id ?? 'acc_owner' : x.approvedById, updatedAt: Date.now() }
+          : x
+      );
+      setState((prev) => ({ ...prev, operatingExpenses: nextOpex }));
+      syncKvPatchToServer({ operatingExpenses: nextOpex });
       showToast(`Status OPEX diubah ke ${status}.`, 'success');
     },
     [activeMember, showToast, syncKvPatchToServer]
@@ -1743,11 +1700,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteOpex = useCallback(
     (opexId: string) => {
-      setState((prev) => {
-        const operatingExpenses = prev.operatingExpenses.filter((x) => x.id !== opexId);
-        syncKvPatchToServer({ operatingExpenses });
-        return { ...prev, operatingExpenses };
-      });
+      const nextOpex = stateRef.current.operatingExpenses.filter((x) => x.id !== opexId);
+      setState((prev) => ({ ...prev, operatingExpenses: nextOpex }));
+      syncKvPatchToServer({ operatingExpenses: nextOpex });
       showToast('Catatan OPEX dihapus.', 'info');
     },
     [showToast, syncKvPatchToServer]
@@ -1755,16 +1710,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const saveOwnerTarget = useCallback(
     (patch: Partial<OwnerFinancialTarget>) => {
-      setState((prev) => {
-        const ownerTarget = {
-          ...prev.ownerTarget,
-          ...patch,
-          updatedById: activeMember?.id ?? 'acc_owner',
-          updatedAt: Date.now(),
-        };
-        syncKvPatchToServer({ ownerTarget });
-        return { ...prev, ownerTarget };
-      });
+      const nextTarget = {
+        ...stateRef.current.ownerTarget,
+        ...patch,
+        updatedById: activeMember?.id ?? 'acc_owner',
+        updatedAt: Date.now(),
+      };
+      setState((prev) => ({ ...prev, ownerTarget: nextTarget }));
+      syncKvPatchToServer({ ownerTarget: nextTarget });
       showToast('Target keuangan Owner disimpan.', 'success');
     },
     [activeMember, showToast, syncKvPatchToServer]
@@ -1785,11 +1738,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         createdByName: activeMember?.displayName ?? 'Owner ReShoes',
         createdAt: now,
       };
-      setState((prev) => {
-        const otherFinancialEntries = [next, ...prev.otherFinancialEntries];
-        syncKvPatchToServer({ otherFinancialEntries });
-        return { ...prev, otherFinancialEntries };
-      });
+      const nextEntries = [next, ...stateRef.current.otherFinancialEntries];
+      setState((prev) => ({ ...prev, otherFinancialEntries: nextEntries }));
+      syncKvPatchToServer({ otherFinancialEntries: nextEntries });
       showToast('Pos pendapatan/beban non-operasional dicatat.', 'success');
     },
     [activeMember, showToast, syncKvPatchToServer]
@@ -1797,11 +1748,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteOtherFinancialEntry = useCallback(
     (entryId: string) => {
-      setState((prev) => {
-        const otherFinancialEntries = prev.otherFinancialEntries.filter((x) => x.id !== entryId);
-        syncKvPatchToServer({ otherFinancialEntries });
-        return { ...prev, otherFinancialEntries };
-      });
+      const nextEntries = stateRef.current.otherFinancialEntries.filter((x) => x.id !== entryId);
+      setState((prev) => ({ ...prev, otherFinancialEntries: nextEntries }));
+      syncKvPatchToServer({ otherFinancialEntries: nextEntries });
     },
     [syncKvPatchToServer]
   );
@@ -1830,18 +1779,24 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       lockedByName: activeMember?.displayName ?? 'Owner ReShoes',
       lockedAtMillis: Date.now(),
     };
-    setState((prev) => {
-      const financialSnapshots = [snap, ...prev.financialSnapshots];
-      syncKvPatchToServer({ financialSnapshots });
-      return {
-        ...prev,
-        financialSnapshots,
-        auditLogs: [
-          makeAudit(prev, 'LOCK_FINANCIAL_SNAPSHOT', 'FinancialPeriodSnapshot', snap.id, `Kunci snapshot P&L ${w.label}`),
-          ...prev.auditLogs,
-        ],
-      };
-    });
+    const nextSnapshots = [snap, ...stateRef.current.financialSnapshots];
+    setState((prev) => ({
+      ...prev,
+      financialSnapshots: nextSnapshots,
+      auditLogs: [
+        makeAudit(prev, 'LOCK_FINANCIAL_SNAPSHOT', 'FinancialPeriodSnapshot', snap.id, `Kunci snapshot P&L ${w.label}`),
+        ...prev.auditLogs,
+      ],
+    }));
+    syncKvPatchToServer(
+      { financialSnapshots: nextSnapshots },
+      {
+        action: 'LOCK_FINANCIAL_SNAPSHOT',
+        entityType: 'FinancialPeriodSnapshot',
+        entityId: snap.id,
+        details: `Kunci snapshot P&L ${w.label}`,
+      }
+    );
     showToast(`Snapshot keuangan periode "${w.label}" dikunci permanen.`, 'success');
   }, [ownerAnalytics, activeMember, makeAudit, showToast, syncKvPatchToServer]);
 
