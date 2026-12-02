@@ -5,10 +5,20 @@ import { useReShoes } from '../store/ReShoesContext';
 import { APP_ROLE_LABELS, WorkshopMember } from '../types/models';
 
 export const AuthScreen: React.FC = () => {
-  const { state, loginAsMember, setAppearanceMode, loadDemoWorkshopData } = useReShoes();
+  const {
+    state,
+    loginAsMember,
+    setAppearanceMode,
+    loadDemoWorkshopData,
+    isStandaloneApp,
+    serverUrl,
+    setServerUrl,
+    connectionStatus,
+  } = useReShoes();
   const [selectedMember, setSelectedMember] = useState<WorkshopMember | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [requirePinCheck, setRequirePinCheck] = useState(false);
+  const [serverUrlDraft, setServerUrlDraft] = useState(serverUrl);
 
   const activeMembers = state.members.filter((m) => m.active);
 
@@ -202,6 +212,38 @@ export const AuthScreen: React.FC = () => {
                   Verifikasi & Masuk
                 </button>
               </div>
+            </form>
+          </ReShoesCard>
+        )}
+        {isStandaloneApp && (
+          <ReShoesCard className="space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-extrabold">Koneksi Server Workshop (Mode APK)</span>
+              <StatusBadge
+                label={connectionStatus === 'online' ? 'Terhubung' : connectionStatus === 'offline' ? 'Offline' : 'Menghubungkan'}
+                tone={connectionStatus === 'online' ? 'success' : 'warning'}
+              />
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setServerUrl(serverUrlDraft);
+              }}
+              className="flex flex-wrap gap-2"
+            >
+              <input
+                type="url"
+                value={serverUrlDraft}
+                onChange={(e) => setServerUrlDraft(e.target.value)}
+                placeholder="https://...run.app atau http://192.168.1.10:3000"
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border-default)] bg-[var(--surface-secondary)] px-3 py-2 text-xs"
+              />
+              <button
+                type="submit"
+                className="rounded-xl bg-[var(--primary)] px-4 py-2 font-bold text-[var(--text-inverted)]"
+              >
+                Simpan Server
+              </button>
             </form>
           </ReShoesCard>
         )}

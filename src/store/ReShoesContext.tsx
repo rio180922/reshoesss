@@ -120,6 +120,34 @@ export interface PersistedState {
 }
 
 const STORAGE_KEY = 'reshoes_web_state_v2';
+const SERVER_URL_STORAGE_KEY = 'reshoes_server_url';
+const DEFAULT_APK_SERVER_URL = 'https://ais-pre-qjrxsvawvlqqfnndhqxwm3-491326563806.asia-northeast1.run.app';
+
+function detectStandaloneShell(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname;
+  return (
+    host === 'appassets.androidplatform.net' ||
+    window.location.protocol === 'file:' ||
+    Boolean((window as unknown as { __RESHOES_NATIVE_APK__?: boolean }).__RESHOES_NATIVE_APK__)
+  );
+}
+
+function normalizeServerBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+function loadInitialServerUrl(): string {
+  try {
+    const saved = localStorage.getItem(SERVER_URL_STORAGE_KEY);
+    if (saved !== null && saved.trim() !== '') {
+      return normalizeServerBaseUrl(saved);
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return detectStandaloneShell() ? DEFAULT_APK_SERVER_URL : '';
+}
 
 function createInitialPersistedState(): PersistedState {
   const now = Date.now();
@@ -206,6 +234,9 @@ interface ReShoesContextValue {
   setHighlightedShoeId: (shoeId: string | null) => void;
   connectionStatus: RealtimeConnectionStatus;
   lastSyncedAt: number | null;
+  serverUrl: string;
+  isStandaloneApp: boolean;
+  setServerUrl: (url: string) => void;
   refreshFromServer: () => Promise<void>;
   toasts: ToastItem[];
   showToast: (message: string, tone?: ToastItem['tone']) => void;
@@ -358,11 +389,32 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [ownerCustomStartMillis, setOwnerCustomStartMillis] = useState<number | null>(null);
   const [ownerCustomEndMillis, setOwnerCustomEndMillis] = useState<number | null>(null);
   const [aiNarrativeState, setAiNarrativeState] = useState<AiNarrativeState>({ status: 'idle' });
+  const [serverUrl, setServerUrlState] = useState<string>(() => loadInitialServerUrl());
+  const isStandaloneApp = useMemo(() => detectStandaloneShell(), []);
 
   const stateRef = useRef(state);
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
+  const serverUrlRef = useRef(serverUrl);
+  useEffect(() => {
+    serverUrlRef.current = serverUrl;
+  }, [serverUrl]);
+
+  const buildApiUrl = useCallback((path: string) => {
+    const base = normalizeServerBaseUrl(serverUrlRef.current);
+    return base ? `${base}${path}` : path;
+  }, []);
+
+  const buildWsUrl = useCallback(() => {
+    const base = normalizeServerBaseUrl(serverUrlRef.current);
+    if (base) {
+      return `${base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')}/ws`;
+    }
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${protocol}//${window.location.host}/ws`;
+  }, []);
 
   const applyServerSnapshot = useCallback((snapshot: Partial<PersistedState> & { serverTimestamp?: number }) => {
     setState((prev) => ({
@@ -408,7 +460,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
     try {
-      const res = await fetch('/api/state');
+      const res = await fetch(buildApiUrl('/api/state'));
       if (!res.ok) throw new Error('HTTP error');
       const data = (await res.json()) as { snapshot?: Partial<PersistedState> & { serverTimestamp?: number } };
       if (data.snapshot) {
@@ -418,7 +470,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     } catch {
       setConnectionStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting');
     }
-  }, [applyServerSnapshot]);
+  }, [applyServerSnapshot, buildApiUrl]);
 
   // Initial HTTP fetch + single managed WebSocket subscription with clean reconnect
   useEffect(() => {
@@ -433,8 +485,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setConnectionStatus('offline');
         return;
       }
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/ws`;
+      const url = buildWsUrl();
 
       try {
         ws = new WebSocket(url);
@@ -497,7 +548,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.removeEventListener('offline', handleOffline);
       ws?.close();
     };
-  }, [applyServerSnapshot, refreshFromServer]);
+  }, [applyServerSnapshot, buildWsUrl, refreshFromServer, serverUrl]);
 
   useEffect(() => {
     try {
@@ -559,17 +610,39 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const isManager = isOwner || isAdmin;
   const isTechnician = activeMember?.role === 'TECHNICIAN';
 
+  const setServerUrl = useCallback(
+    (nextUrl: string) => {
+      const normalized = normalizeServerBaseUrl(nextUrl);
+      serverUrlRef.current = normalized;
+      setServerUrlState(normalized);
+      try {
+        if (normalized) {
+          localStorage.setItem(SERVER_URL_STORAGE_KEY, normalized);
+        } else {
+          localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      showToast(normalized ? `Server workshop diatur ke ${normalized}` : 'Menggunakan server bawaan (same-origin).', 'info');
+    },
+    [showToast]
+  );
+
   const apiRequest = useCallback(
-    async <T,>(url: string, options?: { method?: string; body?: unknown }): Promise<{ ok: boolean; data?: T; error?: string }> => {
+    async <T,>(
+      url: string,
+      options?: { method?: string; body?: unknown; actorOverrideId?: string }
+    ): Promise<{ ok: boolean; data?: T; error?: string }> => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         return {
           ok: false,
           error: 'Koneksi internet terputus. Perubahan antrean produksi membutuhkan konfirmasi server agar aturan FIFO tetap aman.',
         };
       }
-      const actorId = stateRef.current.activeMemberId ?? '';
+      const actorId = options?.actorOverrideId ?? stateRef.current.activeMemberId ?? '';
       try {
-        const res = await fetch(url, {
+        const res = await fetch(buildApiUrl(url), {
           method: options?.method ?? 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -594,7 +667,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       }
     },
-    [applyServerSnapshot]
+    [applyServerSnapshot, buildApiUrl]
   );
 
   const syncKvPatchToServer = useCallback(
@@ -606,7 +679,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const actorId = actorOverrideId ?? stateRef.current.activeMemberId;
       if (!actorId) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      fetch('/api/state/sync', {
+      fetch(buildApiUrl('/api/state/sync'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -636,7 +709,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         });
     },
-    [applyServerSnapshot]
+    [applyServerSnapshot, buildApiUrl]
   );
 
   const makeAudit = useCallback(
@@ -1804,7 +1877,7 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setAiNarrativeState({ status: 'loading' });
     try {
       const payload = buildAiPromptSummary(ownerAnalytics);
-      const res = await fetch('/api/owner/ai-analysis', {
+      const res = await fetch(buildApiUrl('/api/owner/ai-analysis'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ payload }),
@@ -1824,10 +1897,14 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
         message: err instanceof Error ? err.message : 'Koneksi ke server AI gagal.',
       });
     }
-  }, [ownerAnalytics]);
+  }, [buildApiUrl, ownerAnalytics]);
 
   const loadDemoWorkshopData = useCallback(async () => {
-    const res = await apiRequest('/api/demo/load', { method: 'POST' });
+    const fallbackOwnerId =
+      stateRef.current.activeMemberId ??
+      stateRef.current.members.find((m) => m.role === 'OWNER' && m.active)?.id ??
+      'acc_owner';
+    const res = await apiRequest('/api/demo/load', { method: 'POST', actorOverrideId: fallbackOwnerId });
     if (!res.ok) {
       showToast(res.error || 'Gagal memuat simulasi antrean workshop.', 'error');
       return;
@@ -1859,6 +1936,9 @@ export const ReShoesProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setHighlightedShoeId,
     connectionStatus,
     lastSyncedAt,
+    serverUrl,
+    isStandaloneApp,
+    setServerUrl,
     refreshFromServer,
     toasts,
     showToast,
